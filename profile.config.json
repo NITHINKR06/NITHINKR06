@@ -1,9 +1,13 @@
 {
-  "login": "NITHINKR06",
+  "login": "NITHIN",
   "name": "Nithin K R",
   "tagline": "Software Developer",
   "location": "India",
   "status": "Open to new projects",
   "featured": [],
-  "excludeLanguages": ["HTML", "CSS", "Jupyter Notebook"]
+  "guestbook": true,
+  "guestbookBlock": [],
+  "seasons": true,
+  "hemisphere": "north",
+  "archive": true
 }

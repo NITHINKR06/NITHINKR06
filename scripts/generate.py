@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
-"""Draw a GitHub profile as an engineering drawing of your year.
+"""Growth rings: your GitHub history drawn as a cross-section of a tree.
 
-Reads profile.config.json, pulls your public GitHub data through the GraphQL API,
-and writes dark and light SVGs to generated/ plus the tile block in README.md.
+One ring per year since you joined. Busier years grow wider rings, and each
+ring bulges where that year was busiest. Old years darken into heartwood, the
+current year is a pale ring still growing clockwise toward today, and your
+longest break shows as a crack that runs in to the year it happened.
+Featured repositories become small branch cross-sections grown from their own
+commit history.
 
-Text is converted to vector outlines (shaped with HarfBuzz, so kerning is right),
-so the lettering looks identical on every OS and needs no web fonts, which
-GitHub's image sandbox would block anyway.
-
-Usage:
-  GITHUB_TOKEN=... python scripts/generate.py          # real data
-  python scripts/generate.py --demo                    # made-up data, no network
+  GITHUB_TOKEN=... python scripts/generate.py      # real data
+  python scripts/generate.py --demo                # made-up data, no network
 """
 from __future__ import annotations
 
 import argparse
+import calendar
 import datetime as dt
+import hashlib
 import json
 import math
 import os
@@ -26,697 +27,617 @@ import urllib.request
 from html import escape
 from pathlib import Path
 
-import uharfbuzz as hb
-from fontTools.pens.svgPathPen import SVGPathPen
-from fontTools.ttLib import TTFont
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from typeset import Doc, face, fit, wrap, FACES  # noqa: E402
+import features as F  # noqa: E402
 
-ROOT = Path(__file__).resolve().parent.parent
-FONTS = ROOT / "fonts"
+CODE = Path(__file__).resolve().parent.parent
+ROOT = Path.cwd()          # the profile repo; set by --repo-root
 OUT = ROOT / "generated"
+TAU = math.tau
+M = 360  # samples around each ring
 
-# --------------------------------------------------------------------------- #
-# Themes
-# --------------------------------------------------------------------------- #
-THEMES = {
-    "dark": {  # cyanotype: Prussian-blue paper, pale ink, red pencil
-        "paper": "#143a7b",
-        "ink": "#e6eefb",
-        "red": "#ff8a73",
-    },
-    "light": {  # blue ink on drafting film
-        "paper": "#f4f7fb",
-        "ink": "#173f86",
-        "red": "#d2412c",
-    },
+THEMES = {  # only the lettering changes; wood is wood
+    "dark": {"text": "#e6edf3", "muted": "#9198a1", "line": "#c9d1d9"},
+    "light": {"text": "#1f2328", "muted": "#59636e", "line": "#3d444d"},
+}
+WOOD = {
+    "heart_early": ("#8a5230", "#a76a3e"), "heart_late": ("#5a3218", "#764423"),
+    "sap_early": ("#dfb67c", "#ecca97"), "sap_late": ("#b5803f", "#c69455"),
+    "fresh": "#f2deb2", "bark": "#3a2a1f", "bark_hi": "#5b4433", "bark_lo": "#22170f",
+    "pith": "#4a2a16", "crack": "#1c120b",
 }
 
+
 # --------------------------------------------------------------------------- #
-# Type: HarfBuzz shaping + glyph outlines
+# Helpers
 # --------------------------------------------------------------------------- #
-class Face:
-    def __init__(self, style: str):
-        self.subs = []
-        for sub in ("latin", "latin-ext"):
-            path = FONTS / f"archivo-{style}-{sub}.ttf"
-            tt = TTFont(path)
-            blob = hb.Blob.from_file_path(str(path))
-            hbface = hb.Face(blob)
-            font = hb.Font(hbface)
-            self.subs.append({
-                "key": f"{style}{sub.replace('-', '')}",
-                "tt": tt,
-                "hb": font,
-                "cmap": tt.getBestCmap(),
-                "order": tt.getGlyphOrder(),
-                "gs": tt.getGlyphSet(),
-            })
-        self.upm = self.subs[0]["tt"]["head"].unitsPerEm
-        self._paths: dict[str, str] = {}
-
-    def _runs(self, text: str):
-        """Split text into runs that one subset font can render."""
-        runs = []
-        for ch in text:
-            idx = 0
-            for i, s in enumerate(self.subs):
-                if ord(ch) in s["cmap"]:
-                    idx = i
-                    break
-            if runs and runs[-1][0] == idx:
-                runs[-1][1] += ch
-            else:
-                runs.append([idx, ch])
-        return runs
-
-    def shape(self, text: str):
-        """Return [(glyph_id_key, x_advance_units, glyph_name, sub_index)]."""
-        out = []
-        for idx, run in self._runs(text):
-            s = self.subs[idx]
-            buf = hb.Buffer()
-            buf.add_str(run)
-            buf.guess_segment_properties()
-            hb.shape(s["hb"], buf, {"kern": True, "liga": True})
-            for info, pos in zip(buf.glyph_infos, buf.glyph_positions):
-                name = s["order"][info.codepoint]
-                out.append((idx, name, pos.x_offset, pos.x_advance))
-        return out
-
-    def width(self, text: str, size: float, tracking: float = 0) -> float:
-        units = sum(g[3] for g in self.shape(text))
-        n = len(text)
-        return units * size / self.upm + tracking * max(n - 1, 0)
-
-    def glyph_path(self, idx: int, name: str) -> str:
-        key = (idx, name)
-        if key not in self._paths:
-            s = self.subs[idx]
-            pen = SVGPathPen(s["gs"])
-            s["gs"][name].draw(pen)
-            self._paths[key] = pen.getCommands()
-        return self._paths[key]
+def lerp_hex(a: str, b: str, t: float) -> str:
+    pa = [int(a[i:i + 2], 16) for i in (1, 3, 5)]
+    pb = [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(pa, pb))
 
 
-FACES: dict[str, Face] = {}
+def seeded(login: str) -> random.Random:
+    return random.Random(int(hashlib.sha1(login.encode()).hexdigest()[:8], 16))
 
 
-def face(style: str) -> Face:
-    if style not in FACES:
-        FACES[style] = Face(style)
-    return FACES[style]
+def circular_smooth(vals: list[float], sigma: float) -> list[float]:
+    n = len(vals)
+    if n == 0:
+        return []
+    r = max(1, int(sigma * 3))
+    ker = [math.exp(-(k * k) / (2 * sigma * sigma)) for k in range(-r, r + 1)]
+    s = sum(ker)
+    return [sum(vals[(i + k) % n] * ker[k + r] for k in range(-r, r + 1)) / s for i in range(n)]
 
 
-class Doc:
-    """Collects glyph <path> defs so each glyph is stored once per SVG."""
-
-    def __init__(self):
-        self.defs: dict[str, str] = {}
-
-    def text(self, s: str, x: float, y: float, size: float, style: str = "body",
-             fill: str = "var(--ink)", anchor: str = "start", tracking: float = 0,
-             extra: str = "", opacity: float | None = None) -> str:
-        if not s:
-            return ""
-        f = face(style)
-        k = size / f.upm
-        w = f.width(s, size, tracking)
-        if anchor == "middle":
-            x -= w / 2
-        elif anchor == "end":
-            x -= w
-        uses, pen = [], 0.0
-        track_units = tracking / k
-        for idx, name, xoff, adv in f.shape(s):
-            gid = f"{f.subs[idx]['key']}_{re.sub(r'[^A-Za-z0-9]', '_', name)}"
-            d = f.glyph_path(idx, name)
-            if d:
-                if gid not in self.defs:
-                    self.defs[gid] = f'<path id="{gid}" d="{d}"/>'
-                uses.append(f'<use href="#{gid}" x="{pen + xoff:.0f}"/>')
-            pen += adv + track_units
-        op = f' opacity="{opacity}"' if opacity is not None else ""
-        return (f'<g transform="translate({x:.2f},{y:.2f}) scale({k:.5f},{-k:.5f})" '
-                f'fill="{fill}"{op} {extra}>{"".join(uses)}</g>')
-
-    def defs_block(self) -> str:
-        return "<defs>" + "".join(self.defs.values()) + "</defs>"
+def resample(vals: list[float], m: int) -> list[float]:
+    n = len(vals)
+    return [vals[min(n - 1, int(j * n / m))] for j in range(m)]
 
 
-def fit(s: str, style: str, size: float, max_w: float, min_size: float) -> float:
-    """Largest size <= size at which s fits max_w."""
-    f = face(style)
-    while size > min_size and f.width(s, size) > max_w:
-        size -= 1
-    return size
+def xy(cx, cy, r, j):
+    th = TAU * j / M
+    return cx + r * math.sin(th), cy - r * math.cos(th)
 
 
-def wrap(s: str, style: str, size: float, max_w: float, max_lines: int) -> list[str]:
-    f = face(style)
-    words, lines, cur = (s or "").split(), [], ""
-    for w in words:
-        trial = f"{cur} {w}".strip()
-        if f.width(trial, size) <= max_w:
-            cur = trial
+def closed_path(cx, cy, radii) -> str:
+    """Smooth closed curve through polar samples (Catmull-Rom as cubic Béziers)."""
+    pts = [xy(cx, cy, r, j) for j, r in enumerate(radii)]
+    step = 4 if max(radii) > 160 else 8  # thin the samples; the curve stays smooth
+    pts = pts[::step]
+    n = len(pts)
+    d = [f"M{pts[0][0]:.1f} {pts[0][1]:.1f}"]
+    for i in range(n):
+        p0, p1, p2, p3 = pts[i - 1], pts[i], pts[(i + 1) % n], pts[(i + 2) % n]
+        c1 = (p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6)
+        c2 = (p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6)
+        d.append(f"C{c1[0]:.1f} {c1[1]:.1f} {c2[0]:.1f} {c2[1]:.1f} {p2[0]:.1f} {p2[1]:.1f}")
+    return "".join(d) + "Z"
+
+
+def fmt_n(n: int) -> str:
+    return f"{n / 1000:.1f}k".replace(".0k", "k") if n >= 10_000 else f"{n:,}"
+
+
+def month_name(m: int) -> str:
+    return calendar.month_name[m]
+
+
+# --------------------------------------------------------------------------- #
+# Growing a cross-section
+# --------------------------------------------------------------------------- #
+def grow(seasons: list[dict], radius: float, seed: random.Random, sigma: float, vary: float = .58,
+         taper: float = .09, floor: float = .12) -> dict:
+    """seasons: [{label, values (activity through the year), total, frac (0-1 of year
+    elapsed; 1 for complete years)}], innermost first. Returns ring boundaries in px
+    around a pith at the origin, scaled so the outer edge averages `radius`."""
+    n = len(seasons)
+    rates = [math.sqrt(s["total"] / max(s["frac"], 0.08)) for s in seasons]
+    top = max(rates) or 1.0
+    widths = [max(r / top, 0.2) for r in rates]
+    phi = seed.uniform(0, TAU)  # direction the pith drifts away from
+    rings, inner = [], [0.35] * M  # pith radius in raw units
+    for i, s in enumerate(seasons):
+        vals = s["values"]
+        sm = circular_smooth(resample(vals, M) if vals else [0.0] * M, sigma)
+        mx = max(sm) or 1.0
+        phases = [seed.uniform(0, TAU) for _ in range(6)]
+        amps = [seed.uniform(.006, .018) for _ in range(6)]
+        outer = []
+        for j in range(M):
+            th = TAU * j / M
+            f = (1 - vary) + vary * sm[j] / mx
+            if s["frac"] < 1:  # still growing: taper in at New Year, out at today
+                pos = j / M
+                ss = lambda x: x * x * (3 - 2 * x)  # smoothstep
+                g = ss(min(1.0, pos / taper)) * ss(max(0.0, min(1.0, (s["frac"] - pos) / taper)))
+                f *= floor + (1 - floor) * g  # the unfinished part thins, it doesn't vanish
+            ecc = 1 + 0.22 * math.cos(th - phi)
+            wob = sum(a * math.sin((k + 3) * th + p) for k, (a, p) in enumerate(zip(amps, phases)))
+            outer.append(inner[j] + widths[i] * max(f * ecc + wob * (f > 0.05), 0))
+        rings.append({"inner": inner, "outer": outer, "width": widths[i], **s})
+        inner = outer
+    env = [max(r["outer"][j] for r in rings) for j in range(M)]
+    k = radius / (sum(env) / M)
+    for r in rings:
+        r["inner"] = [v * k for v in r["inner"]]
+        r["outer"] = [v * k for v in r["outer"]]
+    return {"rings": rings, "phi": phi}
+
+
+def draw_section(cx, cy, g: dict, seed: random.Random, bark_w: float, uid: str,
+                 heartwood: bool = True, crack: tuple | None = None, animate: bool = True) -> str:
+    rings = g["rings"]
+    n = len(rings)
+    edge = [max(r["outer"][j] for r in rings) for j in range(M)]
+    bark = [edge[j] + bark_w * (0.8 + 0.35 * math.sin(j * 0.9 + seed.random()) * seed.random()) for j in range(M)]
+    out = [f'<g filter="url(#{uid}sh)">']
+    # bark as a band (outer edge minus the wood's edge), so the trunk starts hollow
+    # and the rings visibly fill it from the pith outward
+    out.append(f'<path d="{closed_path(cx, cy, bark)}{closed_path(cx, cy, [e - 1 for e in edge])}" '
+               f'fill="{WOOD["bark"]}" fill-rule="evenodd"/>')
+    # bark fissures
+    fis = []
+    for j in range(0, M, 2):
+        if seed.random() < .7:
+            r0 = edge[j] + bark_w * seed.uniform(.15, .4)
+            r1 = bark[j] - bark_w * seed.uniform(.05, .3)
+            a, b = xy(cx, cy, r0, j), xy(cx, cy, r1, j + seed.uniform(-.6, .6))
+            fis.append(f"M{a[0]:.1f} {a[1]:.1f}L{b[0]:.1f} {b[1]:.1f}")
+    out.append(f'<path d="{"".join(fis)}" stroke="{WOOD["bark_lo"]}" stroke-width="1.4" stroke-linecap="round"/>')
+    out.append(f'<path d="{closed_path(cx, cy, [e + 1.2 for e in edge])}" fill="none" stroke="{WOOD["bark_hi"]}" stroke-width="2.4"/>')
+    out.append("</g>")
+
+    sap_n = max(2, round(n * 0.4)) if heartwood else n
+    wood = []
+    for i in range(n - 1, -1, -1):
+        r = rings[i]
+        is_sap = i >= n - sap_n
+        t = i / max(n - 1, 1)
+        if r["frac"] < 1:
+            early, late = WOOD["fresh"], None  # no latewood yet: the season isn't over
+        elif is_sap:
+            tt = (i - (n - sap_n)) / max(sap_n - 1, 1)
+            early = lerp_hex(*WOOD["sap_early"], tt)
+            late = lerp_hex(*WOOD["sap_late"], tt)
         else:
-            if cur:
-                lines.append(cur)
-            cur = w
-    if cur:
-        lines.append(cur)
-    if len(lines) > max_lines:
-        lines = lines[:max_lines]
-        last = lines[-1]
-        while last and f.width(last + "…", size) > max_w:
-            last = last[:-1].rstrip()
-        lines[-1] = last.rstrip(",.;:") + "…"
-    return lines
+            tt = i / max(n - sap_n - 1, 1)
+            early = lerp_hex(*WOOD["heart_early"], tt)
+            late = lerp_hex(*WOOD["heart_late"], tt)
+        inner, outer = r["inner"], r["outer"]
+        parts = []
+        if late:
+            parts.append(f'<path d="{closed_path(cx, cy, outer)}" fill="{late}"/>')
+            lw = [a + (b - a) * 0.8 for a, b in zip(inner, outer)]
+            parts.append(f'<path d="{closed_path(cx, cy, lw)}" fill="{early}"/>')
+            for q in (.32, .58):
+                gl = [a + (b - a) * q for a, b in zip(inner, outer)]
+                parts.append(f'<path d="{closed_path(cx, cy, gl)}" fill="none" stroke="{late}" stroke-width=".7" opacity=".45"/>')
+        else:
+            parts.append(f'<path d="{closed_path(cx, cy, [max(a, b) for a, b in zip(inner, outer)])}" fill="{early}"/>')
+        delay = f' style="animation-delay:{0.15 + i * 0.14:.2f}s"' if animate else ""
+        wood.append(f'<g class="ring"{delay}>{"".join(parts)}</g>')
+    out += wood
+    # pith
+    out.append(f'<ellipse cx="{cx}" cy="{cy}" rx="{max(2.5, rings[0]["outer"][0] * .18):.1f}" '
+               f'ry="{max(2, rings[0]["outer"][0] * .14):.1f}" fill="{WOOD["pith"]}" class="late"/>')
+    # medullary rays and drying checks, clipped to the wood
+    rays = []
+    for _ in range(int(40 + edge[0] / 4)):
+        j = seed.uniform(0, M)
+        jj = int(j) % M
+        r0 = seed.uniform(.15, .7) * edge[jj]
+        r1 = min(edge[jj] * seed.uniform(.75, .98), edge[jj])
+        a, b = xy(cx, cy, r0, j), xy(cx, cy, r1, j)
+        rays.append(f"M{a[0]:.1f} {a[1]:.1f}L{b[0]:.1f} {b[1]:.1f}")
+    out.append(f'<clipPath id="{uid}cl"><path d="{closed_path(cx, cy, edge)}"/></clipPath>')
+    out.append(f'<g clip-path="url(#{uid}cl)" class="late"><path d="{"".join(rays)}" stroke="#fff4e0" '
+               f'stroke-width=".8" opacity=".09"/>')
+    if crack:
+        j0, ring_i = crack
+        tip = (rings[ring_i]["inner"][j0] + rings[ring_i]["outer"][j0]) / 2
+        steps = 9
+        left, right = [], []
+        for s in range(steps + 1):
+            u = s / steps
+            r = bark[j0] + 2 - (bark[j0] + 2 - tip) * u
+            half = (1 - u) ** 1.2 * 4.2 / max(r, 1) * M / TAU
+            jit = seed.uniform(-.35, .35) if 0 < s < steps else 0
+            left.append(xy(cx, cy, r, j0 - half + jit))
+            right.append(xy(cx, cy, r, j0 + half + jit))
+        pts = left + right[::-1]
+        out.append(f'</g><path class="late" d="M' + "L".join(f"{x:.1f} {y:.1f}" for x, y in pts)
+                   + f'Z" fill="{WOOD["crack"]}"/>')
+    else:
+        out.append("</g>")
+    return "".join(out)
+
+
+def shadow_def(uid: str) -> str:
+    return (f'<filter id="{uid}sh" x="-20%" y="-20%" width="140%" height="150%">'
+            f'<feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#000" flood-opacity=".28"/></filter>')
 
 
 # --------------------------------------------------------------------------- #
 # Data
 # --------------------------------------------------------------------------- #
-QUERY = """
-query($login: String!, $cursor: String) {
-  user(login: $login) {
-    name login bio location followers { totalCount }
-    contributionsCollection {
-      contributionCalendar {
-        totalContributions
-        weeks { contributionDays { date contributionCount } }
-      }
-    }
-    pinnedItems(first: 6, types: REPOSITORY) {
-      nodes { ... on Repository {
-        name nameWithOwner description url stargazerCount forkCount pushedAt
-        primaryLanguage { name }
-      } }
-    }
-    repositories(first: 100, after: $cursor, ownerAffiliations: OWNER,
-                 isFork: false, privacy: PUBLIC) {
-      pageInfo { hasNextPage endCursor }
-      nodes {
-        name nameWithOwner description url stargazerCount forkCount pushedAt
-        primaryLanguage { name }
-        languages(first: 10, orderBy: {field: SIZE, direction: DESC}) {
-          edges { size node { name } }
-        }
-      }
-    }
-  }
-}
-"""
-
-
-def gql(token: str, variables: dict) -> dict:
+def gql(token: str, query: str, variables: dict | None = None) -> dict:
     req = urllib.request.Request(
         "https://api.github.com/graphql",
-        data=json.dumps({"query": QUERY, "variables": variables}).encode(),
-        headers={"Authorization": f"bearer {token}", "User-Agent": "profile-drawing"},
-    )
-    with urllib.request.urlopen(req, timeout=30) as r:
+        data=json.dumps({"query": query, "variables": variables or {}}).encode(),
+        headers={"Authorization": f"bearer {token}", "User-Agent": "growth-rings"})
+    with urllib.request.urlopen(req, timeout=60) as r:
         body = json.load(r)
     if body.get("errors"):
         raise SystemExit(f"GitHub API error: {body['errors']}")
-    return body["data"]["user"]
+    return body["data"]
 
 
-def simplify_repo(r: dict) -> dict:
-    return {
-        "name": r["name"],
-        "full": r["nameWithOwner"],
-        "description": r.get("description") or "",
-        "url": r["url"],
-        "stars": r["stargazerCount"],
-        "forks": r["forkCount"],
-        "pushed": r["pushedAt"][:10],
-        "language": (r.get("primaryLanguage") or {}).get("name") or "",
+USER_Q = """
+query($login: String!, $cursor: String) {
+  user(login: $login) {
+    name login bio location createdAt
+    pinnedItems(first: 6, types: REPOSITORY) { nodes { ... on Repository {
+      name nameWithOwner description url stargazerCount createdAt primaryLanguage { name } } } }
+    repositories(first: 100, after: $cursor, ownerAffiliations: OWNER, isFork: false, privacy: PUBLIC) {
+      pageInfo { hasNextPage endCursor }
+      nodes { name nameWithOwner description url stargazerCount createdAt primaryLanguage { name } }
     }
+  }
+}"""
 
 
-def fetch(login: str, token: str, cfg: dict) -> dict:
+def fetch(login: str, token: str, cfg: dict, today: dt.date) -> dict:
     user, repos, cursor = None, [], None
     while True:
-        u = gql(token, {"login": login, "cursor": cursor})
+        u = gql(token, USER_Q, {"login": login, "cursor": cursor})["user"]
         if u is None:
             raise SystemExit(f"No GitHub user named {login}")
         user = user or u
         repos += u["repositories"]["nodes"]
-        page = u["repositories"]["pageInfo"]
-        if not page["hasNextPage"]:
+        if not u["repositories"]["pageInfo"]["hasNextPage"]:
             break
-        cursor = page["endCursor"]
+        cursor = u["repositories"]["pageInfo"]["endCursor"]
 
-    days = [(d["date"], d["contributionCount"])
-            for w in user["contributionsCollection"]["contributionCalendar"]["weeks"]
-            for d in w["contributionDays"]]
-
-    exclude = set(cfg.get("excludeLanguages", []))
-    langs: dict[str, int] = {}
-    for r in repos:
-        for e in r["languages"]["edges"]:
-            n = e["node"]["name"]
-            if n not in exclude:
-                langs[n] = langs.get(n, 0) + e["size"]
+    joined = dt.date.fromisoformat(user["createdAt"][:10])
+    first_year = max(joined.year, today.year - 24)
+    aliases = "\n".join(
+        f'y{y}: contributionsCollection(from: "{y}-01-01T00:00:00Z", to: "{min(dt.date(y, 12, 31), today)}T23:59:59Z") '
+        f'{{ contributionCalendar {{ weeks {{ contributionDays {{ date contributionCount }} }} }} }}'
+        for y in range(first_year, today.year + 1))
+    cal = gql(token, f'query($login: String!) {{ user(login: $login) {{ {aliases} }} }}', {"login": login})["user"]
+    days = {}
+    for key, v in cal.items():
+        for w in v["contributionCalendar"]["weeks"]:
+            for d in w["contributionDays"]:
+                days[d["date"]] = d["contributionCount"]
 
     by_name = {r["name"].lower(): r for r in repos}
-    featured_names = cfg.get("featured") or []
-    if featured_names:
-        featured = [by_name[n.lower()] for n in featured_names if n.lower() in by_name]
-    else:
-        featured = [r for r in user["pinnedItems"]["nodes"] if r]
+    names = cfg.get("featured") or []
+    featured = ([by_name[n.lower()] for n in names if n.lower() in by_name] if names
+                else [r for r in user["pinnedItems"]["nodes"] if r])
     if not featured:
         featured = sorted(repos, key=lambda r: -r["stargazerCount"])[:4]
+    out_repos = []
+    for r in featured[:6]:
+        owner, name = r["nameWithOwner"].split("/", 1)
+        created = dt.date.fromisoformat(r["createdAt"][:10])
+        y0 = max(created.year, today.year - 9)
+        months = [(y, m) for y in range(y0, today.year + 1) for m in range(1, 13)
+                  if (y, m) <= (today.year, today.month)]
+        hist = "\n".join(
+            f'm{y}_{m:02d}: history(since: "{y}-{m:02d}-01T00:00:00Z", '
+            f'until: "{(y + (m == 12))}-{(m % 12) + 1:02d}-01T00:00:00Z") {{ totalCount }}'
+            for y, m in months)
+        q = (f'query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ '
+             f'defaultBranchRef {{ target {{ ... on Commit {{ {hist} }} }} }} }} }}')
+        ref = gql(token, q)["repository"]["defaultBranchRef"]
+        counts = {}
+        if ref and ref["target"]:
+            for k, v in ref["target"].items():
+                y, m = k[1:].split("_")
+                counts[(int(y), int(m))] = v["totalCount"]
+        out_repos.append({
+            "name": r["name"], "full": r["nameWithOwner"], "url": r["url"],
+            "description": r.get("description") or "", "stars": r["stargazerCount"],
+            "language": (r.get("primaryLanguage") or {}).get("name") or "",
+            "created": created.isoformat(), "monthly": counts})
+    return {"login": user["login"], "name": cfg.get("name") or user["name"] or user["login"],
+            "bio": user.get("bio") or "", "location": user.get("location") or "",
+            "joined": joined.isoformat(), "days": days, "repos": out_repos,
+            "repo_created": [r["createdAt"][:10] for r in repos]}
 
-    others = [r for r in repos if r["name"].lower() != login.lower()]
-    recent = max(others, key=lambda r: r["pushedAt"], default=None)
 
-    return {
-        "login": user["login"],
-        "name": cfg.get("name") or user["name"] or user["login"],
-        "bio": user.get("bio") or "",
-        "location": user.get("location") or "",
-        "followers": user["followers"]["totalCount"],
-        "stars": sum(r["stargazerCount"] for r in repos),
-        "days": days,
-        "languages": sorted(langs.items(), key=lambda kv: -kv[1]),
-        "featured": [simplify_repo(r) for r in featured[:6]],
-        "recent": simplify_repo(recent) if recent else None,
-    }
-
-
-def demo(cfg: dict) -> dict:
-    rnd = random.Random(7)
+def demo(cfg: dict, today: dt.date) -> dict:
+    rnd = random.Random(11)
     login = cfg.get("login") or "your-username"
-    today = dt.date(2026, 12, 16)
-    start = today - dt.timedelta(days=364 + (today.weekday() + 1) % 7)
-    days, d = [], start
-    weekday_bias = [0.9, 1.25, 1.35, 1.2, 1.0, 0.35, 0.3]  # Mon..Sun
-    while d <= today:
-        week = (d - start).days // 7
-        season = 0.6 + 0.5 * math.sin(week / 53 * math.pi * 2.2 + 0.6) + week / 90
-        vacation = 30 <= week <= 32
-        lam = 0 if vacation else max(0.0, season * weekday_bias[d.weekday()] * 7.5)
-        c = 0 if rnd.random() < 0.18 else int(rnd.expovariate(1 / lam)) if lam else 0
-        if rnd.random() < 0.012:
-            c += rnd.randint(18, 30)
-        days.append((d.isoformat(), c))
-        d += dt.timedelta(days=1)
-    names = cfg.get("featured") or ["tidewater", "quillmark", "lattice-ui", "pgsnap"]
-    descs = [
-        "Streaming change-data-capture from Postgres to anything that speaks HTTP.",
-        "A tiny Markdown editor that keeps your notes as plain files in git.",
-        "Accessible headless React components with zero runtime styling.",
-        "Point-in-time snapshots of Postgres schemas for painless code review.",
-    ]
-    langs = ["Go", "TypeScript", "TypeScript", "Rust"]
-    stars = [1840, 912, 436, 128]
-    featured = [{
-        "name": n, "full": f"{login}/{n}", "description": descs[i % 4],
-        "url": f"https://github.com/{login}/{n}", "stars": stars[i % 4],
-        "forks": stars[i % 4] // 9, "pushed": f"2026-12-{(14 - i * 3):02d}",
-        "language": langs[i % 4],
-    } for i, n in enumerate(names[:6])]
-    return {
-        "login": login,
-        "name": cfg.get("name") or login,
-        "followers": 412,
-        "stars": 3516,
-        "days": days,
-        "languages": [("TypeScript", 820_000), ("Go", 540_000), ("Rust", 210_000),
-                      ("Python", 120_000), ("Shell", 40_000), ("Dockerfile", 12_000)],
-        "featured": featured,
-        "recent": featured[0],
-    }
+    joined = dt.date(2017, 3, 9)
+    yearly = {2017: 190, 2018: 240, 2019: 520, 2020: 980, 2021: 1450, 2022: 1180,
+              2023: 640, 2024: 1580, 2025: 2140, 2026: 1990}
+    days = {}
+    for y, tot in yearly.items():
+        start = max(dt.date(y, 1, 1), joined)
+        end = min(dt.date(y, 12, 31), today)
+        n = (end - start).days + 1
+        ph = rnd.uniform(0, TAU)
+        weights = []
+        for i in range(n):
+            d = start + dt.timedelta(i)
+            s = 1 + .75 * math.sin(TAU * d.timetuple().tm_yday / 365 * rnd.choice([1, 2]) + ph)
+            wk = .3 if d.weekday() >= 5 else 1
+            gap = (y == 2023 and dt.date(2023, 6, 20) <= d <= dt.date(2023, 8, 24))
+            weights.append(0 if gap or rnd.random() < .07 else max(s, .05) * wk * rnd.uniform(.3, 1.7))
+        sw = sum(weights) or 1
+        for i, w in enumerate(weights):
+            days[(start + dt.timedelta(i)).isoformat()] = int(round(w / sw * tot * rnd.uniform(.85, 1.15)))
+    specs = [("tidewater", "Streaming change-data-capture from Postgres to anything that speaks HTTP.", 1840, "Go", 2020),
+             ("quillmark", "A tiny Markdown editor that keeps your notes as plain files in git.", 912, "TypeScript", 2022),
+             ("lattice-ui", "Accessible headless React components with zero runtime styling.", 436, "TypeScript", 2023),
+             ("pgsnap", "Point-in-time snapshots of Postgres schemas for painless code review.", 128, "Rust", 2025)]
+    names = cfg.get("featured") or [s[0] for s in specs]
+    repos = []
+    for i, nm in enumerate(names[:6]):
+        _, desc, stars, lang, y0 = specs[i % 4]
+        monthly = {}
+        for y in range(y0, today.year + 1):
+            base = rnd.uniform(10, 60) * (1 + (y - y0) * .3)
+            for m in range(1, 13):
+                if (y, m) <= (today.year, today.month):
+                    monthly[(y, m)] = int(base * rnd.uniform(.2, 1.8))
+        repos.append({"name": nm, "full": f"{login}/{nm}", "url": f"https://github.com/{login}/{nm}",
+                      "description": desc, "stars": stars, "language": lang,
+                      "created": f"{y0}-04-02", "monthly": monthly})
+    months = ["03-08", "01-17", "07-30", "09-20", "05-11", "11-02"]
+    for i, r in enumerate(repos):
+        r["created"] = f"{r['created'][:4]}-{months[i % 6]}"
+    return {"login": login, "name": cfg.get("name") or login, "bio": "", "location": "",
+            "joined": joined.isoformat(), "days": days, "repos": repos,
+            "repo_created": [r["created"] for r in repos] + ["2026-02-03", "2026-10-21"]}
 
 
 # --------------------------------------------------------------------------- #
-# Derived numbers
+# Seasons from data
 # --------------------------------------------------------------------------- #
-def derive(data: dict) -> dict:
-    days = data["days"]
-    total = sum(c for _, c in days)
-    peak = max(days, key=lambda x: x[1]) if days else ("", 0)
-    longest = run = 0
-    for _, c in days:
-        run = run + 1 if c else 0
-        longest = max(longest, run)
-    cur, seq = 0, list(days)
-    if seq and seq[-1][1] == 0:
-        seq = seq[:-1]  # today may simply not have commits yet
-    for _, c in reversed(seq):
-        if not c:
-            break
-        cur += 1
-    wk = [0.0] * 7
-    n = [0] * 7
-    for ds, c in days:
-        i = dt.date.fromisoformat(ds).weekday()
-        wk[i] += c
-        n[i] += 1
-    avg = [wk[i] / n[i] if n[i] else 0 for i in range(7)]
-    return {"total": total, "peak": peak, "longest": longest, "current": cur, "weekday": avg}
+def user_seasons(data: dict, today: dt.date) -> list[dict]:
+    joined = dt.date.fromisoformat(data["joined"])
+    out = []
+    for y in range(max(joined.year, today.year - 24), today.year + 1):
+        ndays = 366 if calendar.isleap(y) else 365
+        vals = [data["days"].get((dt.date(y, 1, 1) + dt.timedelta(i)).isoformat(), 0) for i in range(ndays)]
+        frac = 1.0 if y < today.year else (today.timetuple().tm_yday / ndays)
+        out.append({"label": y, "values": [float(v) for v in vals], "total": sum(vals), "frac": frac})
+    return out
 
 
-def mix(theme: dict, a: float) -> str:
-    """Ink laid over paper at opacity a, as a solid colour."""
-    p = [int(theme["paper"][i:i + 2], 16) for i in (1, 3, 5)]
-    k = [int(theme["ink"][i:i + 2], 16) for i in (1, 3, 5)]
-    return "#" + "".join(f"{round(pp + (kk - pp) * a):02x}" for pp, kk in zip(p, k))
+def repo_seasons(repo: dict, today: dt.date) -> list[dict]:
+    years = sorted({y for y, _ in repo["monthly"]}) or [today.year]
+    out = []
+    for y in years:
+        vals = [float(repo["monthly"].get((y, m), 0)) for m in range(1, 13)]
+        frac = 1.0 if y < today.year else today.timetuple().tm_yday / (366 if calendar.isleap(y) else 365)
+        out.append({"label": y, "values": vals, "total": sum(vals), "frac": frac})
+    return out
 
 
-def fmt_n(n: int) -> str:
-    if n >= 10_000:
-        return f"{n / 1000:.1f}k".replace(".0k", "k")
-    return f"{n:,}"
-
-
-def fmt_d(iso: str) -> str:
-    d = dt.date.fromisoformat(iso[:10])
-    return f"{d.day} {d.strftime('%b')} {d.year}"
-
-
-def fmt_dm(iso: str) -> str:
-    d = dt.date.fromisoformat(iso[:10])
-    return f"{d.day} {d.strftime('%b')}"
+def longest_pause(data: dict, today: dt.date):
+    joined = dt.date.fromisoformat(data["joined"])
+    best, cur, start = (0, None, None), 0, None
+    d = joined + dt.timedelta(days=180)
+    while d < today:
+        if data["days"].get(d.isoformat(), 0) == 0:
+            if cur == 0:
+                start = d
+            cur += 1
+            if cur > best[0]:
+                best = (cur, start, d)
+        else:
+            cur = 0
+        d += dt.timedelta(1)
+    return best
 
 
 # --------------------------------------------------------------------------- #
-# Shared drawing bits
+# Callouts
 # --------------------------------------------------------------------------- #
-def css(theme: dict, extra: str = "") -> str:
-    return (
-        "<style>"
-        f":root{{--paper:{theme['paper']};--ink:{theme['ink']};--red:{theme['red']}}}"
-        f"{extra}"
-        "@media (prefers-reduced-motion:reduce){*{animation:none!important}}"
-        "</style>"
-    )
+def place(callouts: list[dict], lo: float, hi: float, gap: float) -> None:
+    """Keep labels near their feature, inside [lo, hi], at least `gap` apart."""
+    callouts.sort(key=lambda c: c["want"])
+    for c in callouts:
+        c["y"] = min(max(c["want"], lo), hi)
+    for i in range(1, len(callouts)):
+        callouts[i]["y"] = max(callouts[i]["y"], callouts[i - 1]["y"] + gap)
+    if callouts and callouts[-1]["y"] > hi:
+        callouts[-1]["y"] = hi
+        for i in range(len(callouts) - 2, -1, -1):
+            callouts[i]["y"] = min(callouts[i]["y"], callouts[i + 1]["y"] - gap)
 
 
-def sheet(w: int, h: int, minor: int = 20, major: int = 100, gid: str = "grid") -> str:
-    """Paper, drafting grid and frame; 8px transparent margin outside the frame."""
-    return f"""
-<pattern id="{gid}m" width="{minor}" height="{minor}" patternUnits="userSpaceOnUse">
-  <path d="M{minor} 0H0V{minor}" fill="none" stroke="var(--ink)" stroke-width=".5" opacity=".07"/></pattern>
-<pattern id="{gid}M" width="{major}" height="{major}" patternUnits="userSpaceOnUse">
-  <rect width="{major}" height="{major}" fill="url(#{gid}m)"/>
-  <path d="M{major} 0H0V{major}" fill="none" stroke="var(--ink)" stroke-width=".7" opacity=".12"/></pattern>
-<rect x="8" y="8" width="{w - 16}" height="{h - 16}" fill="var(--paper)"/>
-<rect x="8" y="8" width="{w - 16}" height="{h - 16}" fill="url(#{gid}M)"/>
-<rect x="16.5" y="16.5" width="{w - 33}" height="{h - 33}" fill="none" stroke="var(--ink)" stroke-width="1.2" opacity=".85"/>
-"""
-
-
-HATCHES = ["solid", "diag", "cross", "dots", "horiz", "open"]
-
-
-def hatch_defs() -> str:
-    s = 'stroke="var(--ink)" stroke-width="1.3"'
-    return f"""
-<pattern id="h-solid" width="8" height="8" patternUnits="userSpaceOnUse"><rect width="8" height="8" fill="var(--ink)" opacity=".85"/></pattern>
-<pattern id="h-diag" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><path d="M0 0V7" {s}/></pattern>
-<pattern id="h-cross" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><path d="M0 0V8M0 0H8" {s}/></pattern>
-<pattern id="h-dots" width="6" height="6" patternUnits="userSpaceOnUse"><circle cx="3" cy="3" r="1.25" fill="var(--ink)"/></pattern>
-<pattern id="h-horiz" width="6" height="6" patternUnits="userSpaceOnUse"><path d="M0 3H6" {s}/></pattern>
-<pattern id="h-open" width="6" height="6" patternUnits="userSpaceOnUse"><rect width="6" height="6" fill="none"/></pattern>
-"""
-
-
-def svg(w: int, h: int, title: str, body: str, doc: Doc, theme: dict, extra_css: str = "") -> str:
-    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" '
-            f'viewBox="0 0 {w} {h}" role="img" aria-label="{escape(title)}">'
-            f"<title>{escape(title)}</title>{css(theme, extra_css)}{doc.defs_block()}{body}</svg>")
+def draw_callouts(doc: Doc, cs: list[dict], theme: dict, left_x: float, right_x: float) -> str:
+    out = []
+    for c in cs:
+        fx, fy, side, y = c["fx"], c["fy"], c["side"], c["y"]
+        ex = left_x + 14 if side == "L" else right_x - 14
+        tx = left_x if side == "L" else right_x
+        lead = f'M{fx:.1f} {fy:.1f}L{ex:.1f} {y - 6:.1f}L{tx + (-6 if side == "L" else 6):.1f} {y - 6:.1f}'
+        out.append(f'<path d="{lead}" fill="none" stroke="#1c120b" stroke-width="3" opacity=".35"/>'
+                   f'<path d="{lead}" fill="none" stroke="{theme["line"]}" stroke-width="1.1"/>'
+                   f'<circle cx="{fx:.1f}" cy="{fy:.1f}" r="5.5" fill="none" stroke="#1c120b" stroke-width="3" opacity=".35"/>'
+                   f'<circle cx="{fx:.1f}" cy="{fy:.1f}" r="4.5" fill="none" stroke="{theme["line"]}" stroke-width="1.4"/>'
+                   f'<circle cx="{fx:.1f}" cy="{fy:.1f}" r="1.6" fill="{theme["line"]}"/>')
+        anchor = "end" if side == "L" else "start"
+        tx2 = tx - 12 if side == "L" else tx + 12
+        room = (tx2 - 40) if side == "L" else (1200 - 36 - tx2)
+        ts = fit(c["title"], "italic", 21, room, 16)
+        out.append(doc.text(c["title"], tx2, y, ts, "italic", fill=theme["text"], anchor=anchor))
+        for k, line in enumerate(wrap(c["sub"], "body", 17, room, 2)):
+            out.append(doc.text(line, tx2, y + 25 + k * 22, 17, "body", fill=theme["muted"], anchor=anchor))
+    return '<g class="late">' + "".join(out) + "</g>"
 
 
 # --------------------------------------------------------------------------- #
-# Hero: the year as an isometric city
+# Plates
 # --------------------------------------------------------------------------- #
-def hero(data: dict, der: dict, cfg: dict, theme: dict) -> str:
-    W, H = 1200, 680
+CSS = ("<style>"
+       ".ring{transform-box:view-box;transform-origin:var(--o);animation:grow .9s cubic-bezier(.2,.75,.25,1) both}"
+       "@keyframes grow{from{opacity:0;transform:scale(.9)}}"
+       ".late{animation:fade .8s both;animation-delay:var(--late)}"
+       "@keyframes fade{from{opacity:0}}"
+       ".carve{animation:fade .6s both}"
+       "@media (prefers-reduced-motion:reduce){*{animation:none!important}}"
+       "</style>")
+
+
+def hero(data: dict, cfg: dict, theme: dict, today: dt.date, names: list[str] | None = None,
+         season: str = "", sprout: bool = False) -> tuple[str, list[str]]:
+    W, H = 1200, 860
     doc = Doc()
-    days = data["days"]
-    # Calendar grid: weeks start on Sunday in GitHub's calendar
-    first = dt.date.fromisoformat(days[0][0])
-    cells = []
-    for ds, c in days:
-        d = dt.date.fromisoformat(ds)
-        idx = (d - first).days + (first.weekday() + 1) % 7
-        cells.append((idx // 7, idx % 7, c, ds))
-    nweeks = max(w for w, *_ in cells) + 1
+    seasons = user_seasons(data, today)
+    seed = seeded(data["login"])
+    cx, cy, R = 630, 455, 280
+    g = grow(seasons, R, seed, sigma=7)
+    rings = g["rings"]
+    n = len(rings)
 
-    s = 14.0
-    cx, cy = s * math.cos(math.pi / 6), s * 0.5
-    ox = 1150 - (nweeks + 7) * cx
-    oy = 560.0
-    hmax = 150.0
-    mx = max(der["peak"][1], 1)
+    pause = longest_pause(data, today)
+    crack = None
+    if pause[0] >= 14 and pause[1]:
+        mid = pause[1] + (pause[2] - pause[1]) / 2
+        ri = next(i for i, s in enumerate(seasons) if s["label"] == mid.year)
+        ndays = 366 if calendar.isleap(mid.year) else 365
+        crack = (int(M * (mid.timetuple().tm_yday - 1) / ndays) % M, ri)
 
-    def P(w, d, z=0.0):
-        return ox + (w + d) * cx, oy + (d - w) * cy - z
+    late_at = 0.15 + n * 0.14 + 0.4
+    p = [f'<g style="--o:{cx}px {cy}px;--late:{late_at:.2f}s">',
+         draw_section(cx, cy, g, seeded(data["login"] + "w"), F.BARK, "h", crack=crack)]
+    edge, bark = F.edges(g, F.BARK, data["login"] + "w")
+    light = theme is THEMES["light"]
+    fx_svg, blocked = F.season_fx(season, cx, cy, edge, bark, random.Random(today.toordinal()), light, sprout)
+    p.append(fx_svg)
+    knot_svg, knot_cands = F.knots(cx, cy, seasons, g, edge, data["repos"])
+    p.append(knot_svg)
+    carved_svg, carved = F.carve(doc, cx, cy, edge, bark, names or [], blocked, late_at + .4)
+    p.append(carved_svg)
 
-    def poly(pts, **attrs):
-        a = " ".join(f'{k.replace("_", "-")}="{v}"' for k, v in attrs.items())
-        return '<path d="M' + "L".join(f"{x:.0f} {y:.0f}" if abs(x - round(x)) < .05 and abs(y - round(y)) < .05 else f"{x:.1f} {y:.1f}" for x, y in pts) + f'Z" {a}/>'
-
-    parts = []
-    # ground slab outline
-    parts.append(poly([P(0, 0), P(nweeks, 0), P(nweeks, 7), P(0, 7)],
-                      fill="var(--ink)", fill_opacity=".04", stroke="var(--ink)",
-                      stroke_width=".8", stroke_dasharray="4 3", opacity=".7"))
-
-    towers = []
-    for w, d, c, ds in sorted(cells, key=lambda t: (t[1] - t[0], t[0])):
-        if c == 0:
-            parts.append(poly([P(w + .35, d + .35), P(w + .65, d + .35), P(w + .65, d + .65), P(w + .35, d + .65)],
-                              fill="var(--ink)", opacity=".22"))
-            continue
-        t = (c / mx) ** 0.75
-        h = 5 + hmax * t
-        top = [P(w, d, h), P(w + 1, d, h), P(w + 1, d + 1, h), P(w, d + 1, h)]
-        left = [P(w, d, 0), P(w, d + 1, 0), P(w, d + 1, h), P(w, d, h)]
-        front = [P(w, d + 1, 0), P(w + 1, d + 1, 0), P(w + 1, d + 1, h), P(w, d + 1, h)]
-        st = f'stroke="{theme["ink"]}" stroke-width=".7" stroke-linejoin="round"'
-        g = (f'<g class="t" style="animation-delay:{0.25 + w * 0.028:.3f}s" {st}>'
-             + poly(left, fill=mix(theme, .16))
-             + poly(front, fill=mix(theme, .32))
-             + poly(top, fill=mix(theme, .45 + .5 * t))
-             + "</g>")
-        parts.append(g)
-        towers.append((w, d, c, ds, h))
-
-    # Month labels lying on the ground plane, along the front edge
-    iso = "matrix(0.866,-0.5,0.866,0.5,{x:.1f},{y:.1f})"
-    seen = set()
-    for w, d, c, ds in cells:
-        m = ds[:7]
-        if d == 0 and m not in seen and ds[8:] <= "07":
-            seen.add(m)
-            if w > nweeks - 2:
-                continue
-            x, y = P(w, 7.45)
-            label = dt.date.fromisoformat(ds).strftime("%b")
-            parts.append(f'<g transform="{iso.format(x=x, y=y)}">'
-                         + doc.text(label, 0, 13, 15, "note", opacity=.8) + "</g>")
-
-    # Dimension line along the whole year
-    a, b = P(0, 9.6), P(nweeks, 9.6)
-    a1, b1 = P(0, 7.2), P(nweeks, 7.2)
-    a2, b2 = P(0, 10.2), P(nweeks, 10.2)
-    ux, uy = (b[0] - a[0]), (b[1] - a[1])
-    L = math.hypot(ux, uy)
-    ux, uy = ux / L, uy / L
-    ah = lambda p, sgn: (f'<path d="M{p[0]:.1f} {p[1]:.1f}l{sgn * (ux * 11 - uy * 3.5):.1f} {sgn * (uy * 11 + ux * 3.5):.1f}'
-                         f'l{sgn * (uy * 7):.1f} {sgn * (-ux * 7):.1f}Z" fill="var(--ink)"/>')
-    parts.append(f'<g opacity=".85"><path d="M{a1[0]:.1f} {a1[1]:.1f}L{a2[0]:.1f} {a2[1]:.1f}M{b1[0]:.1f} {b1[1]:.1f}L{b2[0]:.1f} {b2[1]:.1f}'
-                 f'M{a[0]:.1f} {a[1]:.1f}L{b[0]:.1f} {b[1]:.1f}" stroke="var(--ink)" stroke-width=".9"/>'
-                 + ah(a, 1) + ah(b, -1) + "</g>")
-    dim = f"{fmt_n(der['total'])} contributions in the last year"
-    mid = P(nweeks / 2, 9.6)
-    tw = face("strong").width(dim, 19)
-    parts.append(f'<g transform="{iso.format(x=mid[0], y=mid[1])}">'
-                 f'<rect x="{-tw / 2 - 8:.1f}" y="-13" width="{tw + 16:.1f}" height="24" fill="var(--paper)"/>'
-                 + doc.text(dim, 0, 7, 19, "strong", anchor="middle") + "</g>")
-
-    # Name block, top-left
+    # name block
     name = data["name"]
-    nsize = fit(name, "display", 78, 600, 40)
-    parts.append(doc.text(name, 60, 132, nsize, "display", tracking=-1.5))
-    y = 186
-    for line in wrap(cfg.get("tagline") or data.get("bio", ""), "body", 24, 520, 2):
-        parts.append(doc.text(line, 62, y, 24, "body"))
-        y += 33
-    y += 14
-    location = cfg.get("location") or data.get("location")
-    if location:
-        parts.append(doc.text(location, 62, y, 19, "note", opacity=.8))
-        y += 28
-    if data.get("recent"):
-        r = data["recent"]
-        parts.append(doc.text(f"Lately working on {r['name']}, last push {fmt_dm(r['pushed'])}",
-                              62, y, 19, "note", opacity=.8))
-        y += 28
-    if cfg.get("status"):
-        parts.append(f'<circle cx="69" cy="{y - 6}" r="5" fill="none" stroke="var(--red)" stroke-width="2"/>')
-        parts.append(doc.text(cfg["status"], 84, y, 19, "strong", fill="var(--red)"))
-        y += 28
-    name_box = (40, 60, 60 + max(face("display").width(name, nsize), 540), y)
-
-    # Red-pencil annotation on the busiest day
-    if towers:
-        pw, pd, pc, pds, ph = max(towers, key=lambda t: t[2])
-        tx, ty = P(pw + .5, pd + .5, ph)
-        l1 = f"Busiest day, {fmt_d(pds)}"
-        l2 = f"{pc} contributions"
-        lw = max(face("note").width(l1, 19), face("strong").width(l2, 21))
-        ex, ey = tx - 70, ty - 64
-        lx = ex - 10 - lw
-        if lx < name_box[2] and ey - 30 < name_box[3]:  # would hit the name block
-            ex, ey = tx + 60, ty - 70
-            lx = ex + 10
-        ex = max(min(ex, W - 40), 40)
-        ey = max(ey, 60)
-        anchor_l = lx < ex
-        parts.append(
-            f'<g class="note"><path class="lead" d="M{tx:.1f} {ty:.1f}L{ex + (0 if anchor_l else 0):.1f} {ey:.1f}"'
-            f' stroke="var(--red)" stroke-width="1.6" fill="none" pathLength="1"/>'
-            f'<circle cx="{tx:.1f}" cy="{ty:.1f}" r="7" fill="none" stroke="var(--red)" stroke-width="1.6"/>'
-            + doc.text(l1, (ex - 10) if anchor_l else (ex + 10), ey - 26, 19, "note",
-                       fill="var(--red)", anchor="end" if anchor_l else "start")
-            + doc.text(l2, (ex - 10) if anchor_l else (ex + 10), ey + 2, 21, "strong",
-                       fill="var(--red)", anchor="end" if anchor_l else "start")
-            + "</g>")
-
-    # Key, lower-left
-    key = (f"One tower per day. Height follows that day's contributions; "
-           f"the tallest is {der['peak'][1]}. Empty squares are days off.")
-    ky = H - 16.5 - 30 - 24 * (len(wrap(key, "note", 17, 380, 3)) - 1)
-    for line in wrap(key, "note", 17, 380, 3):
-        parts.append(doc.text(line, 62, ky, 17, "note", opacity=.7))
-        ky += 24
-
-    # Title block, bottom-right corner of the frame
-    bx, by, bw, bh = W - 16.5 - 420, H - 16.5 - 112, 420, 112
-    tb = [f'<rect x="{bx}" y="{by}" width="{bw}" height="{bh}" fill="var(--paper)" stroke="var(--ink)" stroke-width="1.2"/>',
-          f'<path d="M{bx + 210} {by}V{by + bh}M{bx} {by + 56}H{bx + bw}" stroke="var(--ink)" stroke-width=".8"/>']
-    cellsx = [("Drawn by", f"@{data['login']}"), ("Updated", fmt_d(dt.date.today().isoformat())),
-              ("Stars earned", fmt_n(data["stars"])), ("Followers", fmt_n(data["followers"]))]
-    for i, (lab, val) in enumerate(cellsx):
-        x0 = bx + 14 + (i % 2) * 210
-        y0 = by + (i // 2) * 56
-        tb.append(doc.text(lab, x0, y0 + 20, 15, "note", opacity=.7))
-        vs = fit(val, "strong", 21, 182, 14)
-        tb.append(doc.text(val, x0, y0 + 45, vs, "strong"))
-    parts += tb
-
-    anim = (".t{transform-box:fill-box;transform-origin:50% 100%;animation:rise .8s cubic-bezier(.2,.8,.2,1) both}"
-            "@keyframes rise{from{transform:scaleY(0)}}"
-            ".lead{stroke-dasharray:1;stroke-dashoffset:1;animation:draw .7s 2s ease-out forwards}"
-            "@keyframes draw{to{stroke-dashoffset:0}}"
-            ".note>g,.note>circle{opacity:0;animation:fade .5s 2.4s forwards}"
-            "@keyframes fade{to{opacity:1}}")
-    body = sheet(W, H, gid="hg") + "".join(parts)
-    title = (f"{name}. {der['total']:,} GitHub contributions in the last year, drawn as an isometric city; "
-             f"busiest day {fmt_d(der['peak'][0]) if der['peak'][0] else 'n/a'}.")
-    return svg(W, H, title, body, doc, theme, anim)
-
-
-# --------------------------------------------------------------------------- #
-# Half sheets
-# --------------------------------------------------------------------------- #
-def rhythm(data: dict, der: dict, theme: dict) -> str:
-    W, H = 600, 340
-    doc = Doc()
-    p = [sheet(W, H, gid="rg"), hatch_defs()]
-    p.append(doc.text("Weekly rhythm", 40, 64, 24, "strong"))
-    names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-    avg = der["weekday"]
-    mx = max(avg) or 1
-    best = names[avg.index(max(avg))] if any(avg) else ""
-    x0, base, bw, gap, hm = 40, 270, 30, 12, 150
-    p.append(f'<path d="M{x0 - 6} {base}H{x0 + 7 * (bw + gap) - gap + 6}" stroke="var(--ink)" stroke-width="1"/>')
-    for i, v in enumerate(avg):
-        h = max(2, hm * v / mx)
-        x = x0 + i * (bw + gap)
-        fill = "url(#h-solid)" if names[i] == best else "url(#h-diag)"
-        p.append(f'<rect x="{x}" y="{base - h:.1f}" width="{bw}" height="{h:.1f}" fill="{fill}" stroke="var(--ink)" stroke-width="1"/>')
-        p.append(doc.text(names[i][0], x + bw / 2, base + 26, 17, "note", anchor="middle", opacity=.8))
-    if best:
-        full = {"Mon": "Mondays", "Tue": "Tuesdays", "Wed": "Wednesdays", "Thu": "Thursdays",
-                "Fri": "Fridays", "Sat": "Saturdays", "Sun": "Sundays"}[best]
-        p.append(doc.text(f"Busiest on {full}", 40, 96, 18, "note", opacity=.8))
-    # streaks
-    rx = 360
-    p.append(f'<path d="M{rx - 24} 110V290" stroke="var(--ink)" stroke-width=".8" opacity=".5"/>')
-    p.append(doc.text(str(der["current"]), rx, 190, 84, "display", tracking=-2))
-    p.append(doc.text("day streak" if der["current"] == 1 else "days in a row", rx + 2, 222, 19, "body"))
-    p.append(doc.text("right now", rx + 2, 246, 19, "body", opacity=.75))
-    p.append(doc.text(f"Longest run: {der['longest']} days", rx + 2, 288, 17, "note", opacity=.8))
-    title = f"Weekly rhythm: busiest on {best}. Current streak {der['current']} days, longest {der['longest']} days."
-    return svg(W, H, title, "".join(p), doc, theme)
-
-
-def languages(data: dict, theme: dict) -> str:
-    W, H = 600, 340
-    doc = Doc()
-    p = [sheet(W, H, gid="lg"), hatch_defs()]
-    p.append(doc.text("Languages", 40, 64, 24, "strong"))
-    p.append(doc.text("Share of code across public repositories", 40, 96, 18, "note", opacity=.8))
-    langs = data["languages"]
-    total = sum(b for _, b in langs) or 1
-    top = langs[:5]
-    rest = sum(b for _, b in langs[5:])
-    items = [(n, b / total) for n, b in top] + ([("Other", rest / total)] if rest else [])
-    x, y, w, h = 40, 128, 520, 36
-    cur = x
-    for i, (n, frac) in enumerate(items):
-        seg = w * frac
-        p.append(f'<rect x="{cur:.1f}" y="{y}" width="{seg:.1f}" height="{h}" fill="url(#h-{HATCHES[i]})"/>')
-        cur += seg
-        if i < len(items) - 1:
-            p.append(f'<path d="M{cur:.1f} {y - 8}V{y + h}" stroke="var(--ink)" stroke-width="1"/>')
-    p.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="none" stroke="var(--ink)" stroke-width="1.2"/>')
-    p.append(f'<path d="M{x} {y - 8}V{y}M{x + w} {y - 8}V{y}" stroke="var(--ink)" stroke-width="1"/>')
-    for i, (n, frac) in enumerate(items):
-        col, row = i % 2, i // 2
-        lx, ly = 40 + col * 270, 214 + row * 38
-        p.append(f'<rect x="{lx}" y="{ly - 15}" width="22" height="18" fill="url(#h-{HATCHES[i]})" stroke="var(--ink)" stroke-width="1"/>')
-        pct = f"{frac * 100:.0f}%" if frac >= .01 else "<1%"
-        nm = n if face("body").width(n, 19) < 170 else wrap(n, "body", 19, 160, 1)[0]
-        p.append(doc.text(nm, lx + 34, ly, 19, "body"))
-        p.append(doc.text(pct, lx + 250, ly, 19, "strong", anchor="end"))
-    title = "Languages: " + ", ".join(f"{n} {f * 100:.0f}%" for n, f in items)
-    return svg(W, H, title, "".join(p), doc, theme)
-
-
-def repo_card(r: dict, max_stars: int, theme: dict, idx: int) -> str:
-    W, H = 600, 260
-    doc = Doc()
-    p = [sheet(W, H, gid=f"c{idx}"), hatch_defs()]
-    nsize = fit(r["name"], "display", 32, 520, 20)
-    p.append(doc.text(r["name"], 40, 72, nsize, "display", tracking=-.6))
-    y = 108
-    for line in wrap(r["description"] or "No description yet.", "body", 19, 520, 2):
-        p.append(doc.text(line, 40, y, 19, "body", opacity=.92))
+    ns = fit(name, "display", 86, 640, 44)
+    p.append(doc.text(name, 56, 122, ns, "display", fill=theme["text"], tracking=-1.2))
+    y = 172
+    for line in wrap(cfg.get("tagline") or data.get("bio", ""), "body", 23, 400, 3):
+        p.append(doc.text(line, 58, y, 23, "body", fill=theme["text"]))
+        y += 32
+    meta = [m for m in (cfg.get("location") or data.get("location"), cfg.get("status")) if m]
+    y += 8
+    for m in meta:
+        p.append(doc.text(m, 58, y, 19, "italic", fill=theme["muted"]))
         y += 27
-    # stars as a dimension line, proportional to the most-starred featured repo
-    frac = math.sqrt(r["stars"] / max(max_stars, 1)) if r["stars"] else 0
-    L = 90 + 430 * frac
-    x0, yy = 40, 202
-    p.append(f'<g stroke="var(--ink)" stroke-width="1"><path d="M{x0} {yy - 12}V{yy + 8}M{x0 + L:.1f} {yy - 12}V{yy + 8}M{x0} {yy}H{x0 + L:.1f}"/></g>'
-             f'<path d="M{x0} {yy}l10 -3.5v7Z M{x0 + L:.1f} {yy}l-10 -3.5v7Z" fill="var(--ink)"/>')
-    star = f"{fmt_n(r['stars'])} star" + ("" if r["stars"] == 1 else "s")
-    sw = face("strong").width(star, 18)
-    p.append(f'<rect x="{x0 + L / 2 - sw / 2 - 8:.1f}" y="{yy - 13}" width="{sw + 16:.1f}" height="24" fill="var(--paper)"/>')
-    p.append(doc.text(star, x0 + L / 2, yy + 6, 18, "strong", anchor="middle"))
-    meta = ", ".join(x for x in [r["language"], f"{fmt_n(r['forks'])} forks", f"updated {fmt_dm(r['pushed'])}"] if x)
-    p.append(doc.text(meta, 40, 236, 16, "note", opacity=.75))
-    p.append(doc.text(r["full"], W - 40, 236, 16, "note", anchor="end", opacity=.6))
-    title = f"{r['name']}: {r['description']} {r['stars']} stars. Opens the repository."
-    return svg(W, H, title, "".join(p), doc, theme)
+
+    # callouts
+    edge_l, edge_r = cx - R - 40, cx + R + 40
+    cs = []
+    joined = dt.date.fromisoformat(data["joined"])
+    cs.append({"fx": cx, "fy": cy, "pith": True, "title": "Joined GitHub",
+               "sub": f"{month_name(joined.month)} {joined.year}"})
+    complete = [i for i, r in enumerate(rings) if r["frac"] >= 1]
+    if complete:
+        wi = max(complete, key=lambda i: seasons[i]["total"])
+        r = rings[wi]
+        j = max(range(M), key=lambda j: r["outer"][j] - r["inner"][j])
+        fx, fy = xy(cx, cy, (r["inner"][j] + r["outer"][j]) / 2, j)
+        cs.append({"fx": fx, "fy": fy, "title": f"Widest ring, {seasons[wi]['label']}",
+                   "sub": f"{seasons[wi]['total']:,} contributions"})
+    if crack:
+        j0, _ = crack
+        fx, fy = xy(cx, cy, (rings[-1]["outer"][j0] + 12), j0)
+        a_, b_ = pause[1], pause[2]
+        span = (a_.strftime("%B %Y") if (a_.year, a_.month) == (b_.year, b_.month)
+                else f"{a_.strftime('%b')} to {b_.strftime('%b %Y')}" if a_.year == b_.year
+                else f"{a_.strftime('%b %Y')} to {b_.strftime('%b %Y')}")
+        cs.append({"fx": fx, "fy": fy, "title": f"Longest break, {pause[0]} days", "sub": span})
+    cur = rings[-1]
+    if cur["frac"] < 1:
+        jt = max(0, int(cur["frac"] * M) - 6)
+        fx, fy = xy(cx, cy, (cur["inner"][jt] + cur["outer"][jt]) / 2, jt)
+        cs.append({"fx": fx, "fy": fy, "title": f"{seasons[-1]['label']}, still growing",
+                   "sub": f"{seasons[-1]['total']:,} contributions so far"})
+    # Left column holds the name and legend, so only features well left of centre
+    # (and the pith) label on the left; everything else labels on the right.
+    for c in cs:
+        c["side"] = "L" if (c.get("pith") or c["fx"] < cx - R * .35) else "R"
+        c["want"] = c["fy"] + 6
+    L = [c for c in cs if c["side"] == "L"]
+    Rr = [c for c in cs if c["side"] == "R"]
+    if L:
+        place(L, max(y + 70, 330), 640, 78)
+    if Rr:
+        place(Rr, 150, 800, 78)
+    p.append(draw_callouts(doc, L + Rr, theme, edge_l, edge_r))
+    avoid = [(40, 40, 56 + face("display").width(name, ns), y)]  # name block
+    for c in L + Rr:
+        w = max(face("italic").width(c["title"], 21), face("body").width(c["sub"], 17))
+        x0 = (edge_l - 12 - w) if c["side"] == "L" else (edge_r + 12)
+        avoid.append((x0, c["y"] - 22, x0 + w, c["y"] + 50))
+    avoid.append((40, 690, 380, 790))  # legend
+
+    # core sample: the legend
+    ky = 720
+    for line in wrap("Read from the centre out: one ring for each year, wider for busier years.",
+                     "italic", 17, 300, 2):
+        p.append(doc.text(line, 58, ky, 17, "italic", fill=theme["muted"]))
+        ky += 23
+    sx, sw, sy, sh = 58, 300, ky + 4, 20
+    mean_w = [sum(r["outer"][j] - r["inner"][j] for j in range(M)) / M for r in rings]
+    tot_w = sum(mean_w) or 1
+    xx = sx
+    core, labels = [f'<g class="late">'], []
+    for i, mw in enumerate(mean_w):
+        segw = sw * mw / tot_w
+        sap = i >= n - max(2, round(n * .4))
+        col = WOOD["fresh"] if rings[i]["frac"] < 1 else lerp_hex(*(WOOD["sap_early"] if sap else WOOD["heart_early"]), .5)
+        late = lerp_hex(*(WOOD["sap_late"] if sap else WOOD["heart_late"]), .5)
+        core.append(f'<rect x="{xx:.1f}" y="{sy}" width="{segw:.1f}" height="{sh}" fill="{col}"/>')
+        if rings[i]["frac"] >= 1:
+            core.append(f'<rect x="{xx + segw * .82:.1f}" y="{sy}" width="{segw * .18:.1f}" height="{sh}" fill="{late}"/>')
+        labels.append((xx + segw / 2, str(seasons[i]["label"]), i in (0, n - 1)))
+        xx += segw
+    core.append(f'<rect x="{sx + sw:.1f}" y="{sy}" width="8" height="{sh}" fill="{WOOD["bark"]}"/>')
+    last_x = -1e9
+    keep = [l for l in labels if l[2]] + [l for l in labels if not l[2]]
+    shown = []
+    for x, t, must in keep:  # ends first, then whatever fits between them
+        if all(abs(x - sx2) >= 40 for sx2 in shown):
+            shown.append(x)
+            core.append(doc.text(t, x, sy + sh + 20, 14, "body", fill=theme["muted"], anchor="middle"))
+    core.append("</g>")
+    p += core
+    p.append(F.knot_labels(doc, cx, cy, knot_cands, bark, theme, avoid, W, H))
+
+    total = sum(s["total"] for s in seasons)
+    title = (f"{name}: {n} years on GitHub drawn as tree rings, {total:,} contributions in all. "
+             + " ".join(f"{c['title']}: {c['sub']}." for c in cs))
+    if carved:
+        title += f" Carved in the bark: {', '.join('@' + c for c in carved)}."
+    defs = shadow_def("h") + F.SEASON_DEFS
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" '
+            f'role="img" aria-label="{escape(title)}"><title>{escape(title)}</title>{CSS}'
+            f'<defs>{defs}</defs>{doc.defs_block()}{"".join(p)}</g></svg>'), carved
+
+
+def specimen(repo: dict, theme: dict, today: dt.date, idx: int, max_rings: int) -> str:
+    W, H = 600, 300
+    doc = Doc()
+    seasons = repo_seasons(repo, today)
+    n = len(seasons)
+    R = 50 + 50 * min(n / max(max_rings, 1), 1)
+    cx, cy = 132, 150
+    g = grow(seasons, R, seeded(repo["full"]), sigma=45, vary=.3, taper=.06, floor=.55)
+    late = 0.15 + n * 0.14 + .3
+    p = [f'<g style="--o:{cx}px {cy}px;--late:{late:.2f}s">',
+         draw_section(cx, cy, g, seeded(repo["full"] + "w"), 9, f"s{idx}", heartwood=n >= 5)]
+    tx = 282
+    ns = fit(repo["name"], "display", 36, 300, 22)
+    p.append(doc.text(repo["name"], tx, 108, ns, "display", fill=theme["text"], tracking=-.4))
+    y = 142
+    for line in wrap(repo["description"] or "No description yet.", "body", 18, 284, 3):
+        p.append(doc.text(line, tx, y, 18, "body", fill=theme["text"]))
+        y += 25
+    y0 = seasons[0]["label"]
+    rings_word = "ring" if n == 1 else "rings"
+    c = dt.date.fromisoformat(repo["created"])
+    meta = f"Branched {c.strftime('%B %Y')}, {n} {rings_word}"
+    p.append(doc.text(meta, tx, y + 14, 16, "italic", fill=theme["muted"]))
+    tail = ", ".join(x for x in (repo["language"], f"{fmt_n(repo['stars'])} star{'s' if repo['stars'] != 1 else ''}") if x)
+    p.append(doc.text(tail, tx, y + 37, 16, "italic", fill=theme["muted"]))
+    title = f"{repo['name']}: {repo['description']} Grown since {y0}; {repo['stars']} stars. Opens the repository."
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" '
+            f'role="img" aria-label="{escape(title)}"><title>{escape(title)}</title>{CSS}'
+            f'<defs>{shadow_def(f"s{idx}")}</defs>{doc.defs_block()}{"".join(p)}</g></svg>')
 
 
 # --------------------------------------------------------------------------- #
-# README block
+# README
 # --------------------------------------------------------------------------- #
 def pic(name: str, alt: str, width: str, href: str | None = None) -> str:
     img = (f'<picture><source media="(prefers-color-scheme: dark)" srcset="generated/{name}-dark.svg">'
@@ -725,60 +646,103 @@ def pic(name: str, alt: str, width: str, href: str | None = None) -> str:
     return f'<a href="{href}">{img}</a>' if href else img
 
 
-def readme_block(data: dict, der: dict) -> str:
-    # One paragraph, no whitespace between tiles: the 100% and 50% widths wrap the
-    # rows by themselves, and the 8px margin inside each SVG gives even gutters.
-    tiles = [pic("hero", f"{data['name']}: {der['total']:,} contributions in the last year, drawn as a city", "100%"),
-             pic("rhythm", "Weekly rhythm and streaks", "50%"),
-             pic("languages", "Languages used", "50%")]
-    tiles += [pic(f"repo-{i}", f"{r['name']}: {r['description']}", "50%", r["url"])
-              for i, r in enumerate(data["featured"])]
-    return "<p>" + "".join(tiles) + "</p>"
-
-
-def update_readme(block: str) -> None:
+def update_readme(data: dict, years: int, repo: str, guestbook: dict | None, archive: bool) -> None:
+    alt = f"{data['name']}: {years} years on GitHub, drawn as tree rings"
+    rows = [f'<p>{pic("rings", alt, "100%")}</p>']
+    links = []
+    if guestbook is not None:
+        n = guestbook["count"]
+        links.append(f'<a href="{F.carve_link(repo)}"><b>Carve your name in this tree</b></a>')
+        if n:
+            links.append(f'<a href="GUESTBOOK.md">{n} {"person has" if n == 1 else "people have"} so far</a>')
+    if archive:
+        links.append('<a href="rings/README.md">Rings archive</a>')
+    if links:
+        rows.append('<p align="center">' + " &emsp; ".join(links) + "</p>")
+    tiles = [pic(f"repo-{i}", f"{r['name']}: {r['description']}", "50%", r["url"])
+             for i, r in enumerate(data["repos"])]
+    if tiles:
+        rows.append("<p>" + "".join(tiles) + "</p>")
+    block = "\n\n".join(rows)
     path = ROOT / "README.md"
-    text = path.read_text() if path.exists() else "<!-- profile:start -->\n<!-- profile:end -->\n"
-    new = re.sub(r"<!-- profile:start -->.*?<!-- profile:end -->",
-                 lambda _: f"<!-- profile:start -->\n{block}\n<!-- profile:end -->", text, flags=re.S)
-    path.write_text(new)
+    text = path.read_text() if path.exists() else "<!-- rings:start -->\n<!-- rings:end -->\n"
+    path.write_text(re.sub(r"<!-- rings:start -->.*?<!-- rings:end -->",
+                           lambda _: f"<!-- rings:start -->\n{block}\n<!-- rings:end -->", text, flags=re.S))
 
 
-# --------------------------------------------------------------------------- #
+def env_overrides(cfg: dict) -> dict:
+    """Settings from the GitHub Action's inputs (GR_*), over profile.config.json."""
+    out = dict(cfg)
+    for key, env in [("name", "GR_NAME"), ("tagline", "GR_TAGLINE"), ("location", "GR_LOCATION"),
+                     ("status", "GR_STATUS"), ("hemisphere", "GR_HEMISPHERE")]:
+        if os.environ.get(env):
+            out[key] = os.environ[env]
+    if os.environ.get("GR_FEATURED"):
+        out["featured"] = [x.strip() for x in os.environ["GR_FEATURED"].split(",") if x.strip()]
+    for key, env in [("guestbook", "GR_GUESTBOOK"), ("seasons", "GR_SEASONS"), ("archive", "GR_ARCHIVE")]:
+        v = os.environ.get(env, "").strip().lower()
+        if v in ("true", "false"):
+            out[key] = v == "true"
+    return out
+
+
+DEMO_GUESTS = ["mosswright", "tern-labs", "quietbyte", "jules-ok", "ferrofox", "pinecone42", "ada-r", "lowtide"]
+
+
 def main() -> None:
+    global ROOT, OUT
     ap = argparse.ArgumentParser()
-    ap.add_argument("--demo", action="store_true", help="use made-up data, no network")
-    ap.add_argument("--config", default=str(ROOT / "profile.config.json"))
-    args = ap.parse_args()
-    cfg = json.loads(Path(args.config).read_text())
+    ap.add_argument("--demo", action="store_true", help="made-up history, no network")
+    ap.add_argument("--repo-root", default=".", help="the profile repository to write into")
+    ap.add_argument("--config", help="defaults to <repo-root>/profile.config.json")
+    ap.add_argument("--today", help="pretend today is YYYY-MM-DD (for previews)")
+    a = ap.parse_args()
+    ROOT = Path(a.repo_root).resolve()
+    OUT = ROOT / "generated"
+    cfg_path = Path(a.config) if a.config else ROOT / "profile.config.json"
+    cfg = env_overrides(json.loads(cfg_path.read_text()) if cfg_path.exists() else {})
+    today = dt.date.fromisoformat(a.today) if a.today else dt.date.today()
+    use_guestbook = cfg.get("guestbook", True)
+    use_seasons = cfg.get("seasons", True)
+    use_archive = cfg.get("archive", True)
+    repo = os.environ.get("GITHUB_REPOSITORY") or f"{cfg.get('login', 'your-username')}/{cfg.get('login', 'your-username')}"
 
-    if args.demo:
-        data = demo(cfg)
+    if a.demo:
+        data = demo(cfg, today)
+        book = F.load_guestbook(ROOT) or [{"login": n, "date": "2026-12-01", "issue": 0} for n in DEMO_GUESTS]
     else:
         token = os.environ.get("GITHUB_TOKEN")
         login = os.environ.get("GITHUB_REPOSITORY_OWNER") or cfg.get("login")
         if not token or not login:
             sys.exit("Set GITHUB_TOKEN, and 'login' in profile.config.json when running locally; or use --demo")
-        data = fetch(login, token, cfg)
+        if use_guestbook and os.environ.get("GR_REPO_TOKEN") and os.environ.get("GITHUB_REPOSITORY"):
+            added = F.process_guestbook(ROOT, repo, os.environ["GR_REPO_TOKEN"], cfg, today)
+            if added:
+                print("Carved:", ", ".join(added))
+        book = F.load_guestbook(ROOT)
+        data = fetch(login, token, cfg, today)
 
-    der = derive(data)
     OUT.mkdir(exist_ok=True)
-    for old in OUT.glob("repo-*.svg"):
+    for old in OUT.glob("*.svg"):
         old.unlink()
-    max_stars = max((r["stars"] for r in data["featured"]), default=1)
+    season = F.season_of(today, cfg.get("hemisphere", "north")) if use_seasons else ""
+    sprout = use_seasons and F.is_anniversary(dt.date.fromisoformat(data["joined"]), today)
+    names = [e["login"] for e in book] if use_guestbook else []
+    max_rings = max((len(repo_seasons(r, today)) for r in data["repos"]), default=1)
+    carved = []
     for tname, theme in THEMES.items():
         FACES.clear()
-        files = {
-            "hero": hero(data, der, cfg, theme),
-            "rhythm": rhythm(data, der, theme),
-            "languages": languages(data, theme),
-        }
-        for i, r in enumerate(data["featured"]):
-            files[f"repo-{i}"] = repo_card(r, max_stars, theme, i)
-        for n, content in files.items():
-            (OUT / f"{n}-{tname}.svg").write_text(content)
-    update_readme(readme_block(data, der))
-    print(f"Drew {len(data['featured'])} repos, {der['total']} contributions, peak {der['peak']}")
+        svg, carved = hero(data, cfg, theme, today, ["@" + n for n in names], season, sprout)
+        (OUT / f"rings-{tname}.svg").write_text(svg)
+        for i, r in enumerate(data["repos"]):
+            (OUT / f"repo-{i}-{tname}.svg").write_text(specimen(r, theme, today, i, max_rings))
+    if use_guestbook and book:
+        F.write_guestbook_page(ROOT, book, [c.lstrip("@") for c in carved], data["name"])
+    done = F.write_archive(ROOT, data, today) if use_archive else []
+    years = len(user_seasons(data, today))
+    update_readme(data, years, repo, {"count": len(book)} if use_guestbook else None, bool(done))
+    print(f"Grew {years} rings and {len(data['repos'])} branches; {len(carved)} names in the bark; "
+          f"season {season or 'off'}; archive {done[-1] if done else 'none'}")
 
 
 if __name__ == "__main__":

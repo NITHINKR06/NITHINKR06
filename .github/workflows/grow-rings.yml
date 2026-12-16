@@ -1,0 +1,42 @@
+name: Grow rings
+
+on:
+  schedule:
+    - cron: "23 3 * * *"   # once a day
+  workflow_dispatch:
+  issues:
+    types: [opened]        # someone asked to carve their name
+  push:
+    branches: [main]
+    paths:
+      - profile.config.json
+      - scripts/**
+      - fonts/**
+      - action.yml
+      - .github/workflows/grow-rings.yml
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: grow-rings
+  cancel-in-progress: false
+
+jobs:
+  grow:
+    if: >-
+      github.event_name != 'issues' ||
+      startsWith(github.event.issue.title, 'Carve') ||
+      startsWith(github.event.issue.title, 'carve')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      # This repo carries the action itself (action.yml), so it runs from here.
+      # Other people can use yours as: uses: your-username/growth-rings@v1
+      - uses: ./
+        with:
+          # Optional: add a PROFILE_TOKEN secret (classic PAT, read:user) to count private contributions.
+          token: ${{ secrets.PROFILE_TOKEN || github.token }}

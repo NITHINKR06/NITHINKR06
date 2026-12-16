@@ -1,0 +1,94 @@
+name: Growth rings
+description: Draw your GitHub history as a tree cross-section, with knots for your projects, a carve-your-name guestbook, seasons and a rings archive.
+author: your-username
+branding:
+  icon: circle
+  color: orange
+
+inputs:
+  token:
+    description: Token for reading your contribution history. A classic PAT with read:user also counts private contributions.
+    default: ${{ github.token }}
+  featured:
+    description: Comma-separated repository names to draw as knots and branch cards. Empty uses your pinned repositories.
+    default: ""
+  guestbook:
+    description: Carve the authors of "Carve…" issues into the bark.
+    default: "true"
+  seasons:
+    description: Dress the drawing for the time of year.
+    default: "true"
+  hemisphere:
+    description: north or south, for the seasons.
+    default: north
+  archive:
+    description: Keep rings/<year>.svg for each finished year and a year-end card in cards/.
+    default: "true"
+  name:
+    description: Name on the drawing. Empty uses your GitHub name.
+    default: ""
+  tagline:
+    description: Line under your name. Empty uses your GitHub bio.
+    default: ""
+  location:
+    description: Empty uses your GitHub location.
+    default: ""
+  status:
+    description: An extra line, such as "Open to new projects".
+    default: ""
+  commit:
+    description: Commit and push the new drawing.
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Install
+      shell: bash
+      run: pip install -q -r "$GITHUB_ACTION_PATH/requirements.txt"
+
+    - name: Grow the rings
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        GITHUB_TOKEN: ${{ inputs.token }}
+        GR_REPO_TOKEN: ${{ github.token }}
+        GR_FEATURED: ${{ inputs.featured }}
+        GR_GUESTBOOK: ${{ inputs.guestbook }}
+        GR_SEASONS: ${{ inputs.seasons }}
+        GR_HEMISPHERE: ${{ inputs.hemisphere }}
+        GR_ARCHIVE: ${{ inputs.archive }}
+        GR_NAME: ${{ inputs.name }}
+        GR_TAGLINE: ${{ inputs.tagline }}
+        GR_LOCATION: ${{ inputs.location }}
+        GR_STATUS: ${{ inputs.status }}
+      run: python "$GITHUB_ACTION_PATH/scripts/generate.py" --repo-root "$GITHUB_WORKSPACE"
+
+    - name: Year-end card as PNG
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      run: |
+        shopt -s nullglob
+        todo=()
+        for f in cards/*.svg; do [ -f "${f%.svg}.png" ] || todo+=("$f"); done
+        if [ ${#todo[@]} -gt 0 ]; then
+          command -v rsvg-convert >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq librsvg2-bin; }
+          for f in "${todo[@]}"; do rsvg-convert -w 1280 "$f" -o "${f%.svg}.png"; done
+        fi
+
+    - name: Commit
+      if: inputs.commit == 'true'
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      run: |
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        for p in generated rings cards README.md guestbook.json GUESTBOOK.md; do
+          [ -e "$p" ] && git add -A "$p"
+        done
+        git diff --cached --quiet || git commit -q -m "Grow rings"
+        git push
