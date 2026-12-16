@@ -1,8 +1,8 @@
 {
-  "login": "your-username",
-  "name": "",
-  "tagline": "",
-  "location": "",
+  "login": "NITHINKR06",
+  "name": "Nithin K R",
+  "tagline": "Software Developer",
+  "location": "India",
   "status": "Open to new projects",
   "featured": [],
   "excludeLanguages": ["HTML", "CSS", "Jupyter Notebook"]
