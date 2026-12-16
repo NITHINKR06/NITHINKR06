@@ -82,10 +82,10 @@ def xy(cx, cy, r, j):
     return cx + r * math.sin(th), cy - r * math.cos(th)
 
 
-def closed_path(cx, cy, radii) -> str:
+def closed_path(cx, cy, radii, step: int | None = None) -> str:
     """Smooth closed curve through polar samples (Catmull-Rom as cubic Béziers)."""
     pts = [xy(cx, cy, r, j) for j, r in enumerate(radii)]
-    step = 4 if max(radii) > 160 else 8  # thin the samples; the curve stays smooth
+    step = step or (4 if max(radii) > 160 else 8)  # thin the samples; the curve stays smooth
     pts = pts[::step]
     n = len(pts)
     d = [f"M{pts[0][0]:.1f} {pts[0][1]:.1f}"]
@@ -109,7 +109,7 @@ def month_name(m: int) -> str:
 # Growing a cross-section
 # --------------------------------------------------------------------------- #
 def grow(seasons: list[dict], radius: float, seed: random.Random, sigma: float, vary: float = .58,
-         taper: float = .09, floor: float = .12) -> dict:
+         taper: float = .09, floor: float = .12, ecc_amt: float = .22) -> dict:
     """seasons: [{label, values (activity through the year), total, frac (0-1 of year
     elapsed; 1 for complete years)}], innermost first. Returns ring boundaries in px
     around a pith at the origin, scaled so the outer edge averages `radius`."""
@@ -134,7 +134,7 @@ def grow(seasons: list[dict], radius: float, seed: random.Random, sigma: float, 
                 ss = lambda x: x * x * (3 - 2 * x)  # smoothstep
                 g = ss(min(1.0, pos / taper)) * ss(max(0.0, min(1.0, (s["frac"] - pos) / taper)))
                 f *= floor + (1 - floor) * g  # the unfinished part thins, it doesn't vanish
-            ecc = 1 + 0.22 * math.cos(th - phi)
+            ecc = 1 + ecc_amt * math.cos(th - phi)
             wob = sum(a * math.sin((k + 3) * th + p) for k, (a, p) in enumerate(zip(amps, phases)))
             outer.append(inner[j] + widths[i] * max(f * ecc + wob * (f > 0.05), 0))
         rings.append({"inner": inner, "outer": outer, "width": widths[i], **s})
@@ -145,6 +145,35 @@ def grow(seasons: list[dict], radius: float, seed: random.Random, sigma: float, 
         r["inner"] = [v * k for v in r["inner"]]
         r["outer"] = [v * k for v in r["outer"]]
     return {"rings": rings, "phi": phi}
+
+
+def grow_user(seasons: list[dict], radius: float, login: str) -> dict:
+    """The main tree. Few rings get a rounder, calmer shape so a young account
+    doesn't come out as a lumpy potato; the unfinished ring thins instead of denting."""
+    n = len(seasons)
+    return grow(seasons, radius, seeded(login), sigma=11, vary=.42 if n >= 6 else .32,
+                floor=.5, ecc_amt=.2 if n >= 7 else .1)
+
+
+def month_marks(r: dict) -> list[float]:
+    """Where the faint grain lines sit inside a ring: one per month (or per value),
+    spaced by how much happened, so busy months read as wider grain."""
+    vals = r.get("values") or []
+    if len(vals) >= 24:  # daily values: fold into 12 months
+        k = len(vals) / 12
+        vals = [sum(vals[int(i * k):int((i + 1) * k)]) for i in range(12)]
+    if r["frac"] < 1 and len(vals) >= 2:
+        vals = vals[:max(1, int(r["frac"] * len(vals) + .5))]
+    if len(vals) < 2:
+        return [.35, .65]
+    tot = sum(vals)
+    if tot <= 0:
+        return [(i + 1) / len(vals) for i in range(len(vals) - 1)]
+    out, run = [], 0.0
+    for v in vals[:-1]:
+        run += v
+        out.append(.08 + .84 * run / tot)
+    return out
 
 
 def draw_section(cx, cy, g: dict, seed: random.Random, bark_w: float, uid: str,
@@ -192,11 +221,14 @@ def draw_section(cx, cy, g: dict, seed: random.Random, bark_w: float, uid: str,
             parts.append(f'<path d="{closed_path(cx, cy, outer)}" fill="{late}"/>')
             lw = [a + (b - a) * 0.8 for a, b in zip(inner, outer)]
             parts.append(f'<path d="{closed_path(cx, cy, lw)}" fill="{early}"/>')
-            for q in (.32, .58):
-                gl = [a + (b - a) * q for a, b in zip(inner, outer)]
-                parts.append(f'<path d="{closed_path(cx, cy, gl)}" fill="none" stroke="{late}" stroke-width=".7" opacity=".45"/>')
+            grain = "".join(closed_path(cx, cy, [a + (b - a) * .8 * q for a, b in zip(inner, outer)], 8)
+                            for q in month_marks(r))
+            parts.append(f'<path d="{grain}" fill="none" stroke="{late}" stroke-width=".7" opacity=".38"/>')
         else:
             parts.append(f'<path d="{closed_path(cx, cy, [max(a, b) for a, b in zip(inner, outer)])}" fill="{early}"/>')
+            grain = "".join(closed_path(cx, cy, [a + max(b - a, 0) * q for a, b in zip(inner, outer)], 8)
+                            for q in month_marks(r))
+            parts.append(f'<path d="{grain}" fill="none" stroke="#d4b27a" stroke-width=".7" opacity=".5"/>')
         delay = f' style="animation-delay:{0.15 + i * 0.14:.2f}s"' if animate else ""
         wood.append(f'<g class="ring"{delay}>{"".join(parts)}</g>')
     out += wood
@@ -218,6 +250,7 @@ def draw_section(cx, cy, g: dict, seed: random.Random, bark_w: float, uid: str,
     if crack:
         j0, ring_i = crack
         tip = (rings[ring_i]["inner"][j0] + rings[ring_i]["outer"][j0]) / 2
+        tip = max(tip, edge[j0] - .42 * sum(edge) / M)  # a drying check, not a split log
         steps = 9
         left, right = [], []
         for s in range(steps + 1):
@@ -391,13 +424,33 @@ def user_seasons(data: dict, today: dt.date) -> list[dict]:
     return out
 
 
+def repo_unit(repo: dict, today: dt.date) -> int:
+    """Months per ring: young repos get a ring a month, so they still show growth."""
+    c = dt.date.fromisoformat(repo["created"])
+    age = (today.year - c.year) * 12 + today.month - c.month + 1
+    return 12 if age >= 36 else 3 if age >= 12 else 1
+
+
 def repo_seasons(repo: dict, today: dt.date) -> list[dict]:
-    years = sorted({y for y, _ in repo["monthly"]}) or [today.year]
+    c = dt.date.fromisoformat(repo["created"])
+    unit = repo_unit(repo, today)
+    months = []
+    y, m = (c.year, 1) if unit == 12 else (c.year, c.month)
+    while (y, m) <= (today.year, today.month):
+        months.append((y, m))
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    counts = [float(repo["monthly"].get(k, 0)) for k in months]
+    if unit == 12:  # months before the repo existed take the first real month's value
+        first = next((i for i, k in enumerate(months) if k >= (c.year, c.month)), 0)
+        counts = [counts[first]] * first + counts[first:]
+    month_frac = (today.day - 1) / calendar.monthrange(today.year, today.month)[1]
     out = []
-    for y in years:
-        vals = [float(repo["monthly"].get((y, m), 0)) for m in range(1, 13)]
-        frac = 1.0 if y < today.year else today.timetuple().tm_yday / (366 if calendar.isleap(y) else 365)
-        out.append({"label": y, "values": vals, "total": sum(vals), "frac": frac})
+    for i in range(0, len(months), unit):
+        vals = counts[i:i + unit]
+        span = months[i:i + unit]
+        frac = 1.0 if i + unit < len(months) else min(1.0, (len(span) - 1 + month_frac) / unit)
+        out.append({"label": span[0][0] if unit == 12 else f"{span[0][0]}-{span[0][1]:02d}",
+                    "values": vals if len(vals) > 1 else vals * 2, "total": sum(vals), "frac": frac})
     return out
 
 
@@ -474,9 +527,8 @@ def hero(data: dict, cfg: dict, theme: dict, today: dt.date, names: list[str] | 
     W, H = 1200, 860
     doc = Doc()
     seasons = user_seasons(data, today)
-    seed = seeded(data["login"])
-    cx, cy, R = 630, 455, 280
-    g = grow(seasons, R, seed, sigma=7)
+    cx, cy, R = 640, 460, 268
+    g = grow_user(seasons, R, data["login"])
     rings = g["rings"]
     n = len(rings)
 
@@ -505,7 +557,7 @@ def hero(data: dict, cfg: dict, theme: dict, today: dt.date, names: list[str] | 
     ns = fit(name, "display", 86, 640, 44)
     p.append(doc.text(name, 56, 122, ns, "display", fill=theme["text"], tracking=-1.2))
     y = 172
-    for line in wrap(cfg.get("tagline") or data.get("bio", ""), "body", 23, 400, 3):
+    for line in wrap(cfg.get("tagline") or data.get("bio", ""), "body", 23, 360, 3):
         p.append(doc.text(line, 58, y, 23, "body", fill=theme["text"]))
         y += 32
     meta = [m for m in (cfg.get("location") or data.get("location"), cfg.get("status")) if m]
@@ -515,7 +567,8 @@ def hero(data: dict, cfg: dict, theme: dict, today: dt.date, names: list[str] | 
         y += 27
 
     # callouts
-    edge_l, edge_r = cx - R - 40, cx + R + 40
+    bark_x = [xy(cx, cy, bark[j], j)[0] for j in range(M)]
+    edge_l, edge_r = min(bark_x) - 26, max(bark_x) + 26
     cs = []
     joined = dt.date.fromisoformat(data["joined"])
     cs.append({"fx": cx, "fy": cy, "pith": True, "title": "Joined GitHub",
@@ -605,31 +658,40 @@ def hero(data: dict, cfg: dict, theme: dict, today: dt.date, names: list[str] | 
             f'<defs>{defs}</defs>{doc.defs_block()}{"".join(p)}</g></svg>'), carved
 
 
-def specimen(repo: dict, theme: dict, today: dt.date, idx: int, max_rings: int) -> str:
+def repo_age_months(repo: dict, today: dt.date) -> int:
+    c = dt.date.fromisoformat(repo["created"])
+    return (today.year - c.year) * 12 + today.month - c.month + 1
+
+
+def specimen(repo: dict, theme: dict, today: dt.date, idx: int, max_age: int) -> str:
     W, H = 600, 300
     doc = Doc()
     seasons = repo_seasons(repo, today)
     n = len(seasons)
-    R = 50 + 50 * min(n / max(max_rings, 1), 1)
+    R = 56 + 44 * min(math.sqrt(repo_age_months(repo, today) / max(max_age, 1)), 1)
     cx, cy = 132, 150
-    g = grow(seasons, R, seeded(repo["full"]), sigma=45, vary=.3, taper=.06, floor=.55)
+    g = grow(seasons, R, seeded(repo["full"]), sigma=45, vary=.25, taper=.06, floor=.6, ecc_amt=.12)
     late = 0.15 + n * 0.14 + .3
     p = [f'<g style="--o:{cx}px {cy}px;--late:{late:.2f}s">',
          draw_section(cx, cy, g, seeded(repo["full"] + "w"), 9, f"s{idx}", heartwood=n >= 5)]
     tx = 282
     ns = fit(repo["name"], "display", 36, 300, 22)
     p.append(doc.text(repo["name"], tx, 108, ns, "display", fill=theme["text"], tracking=-.4))
+    c = dt.date.fromisoformat(repo["created"])
+    y0 = c.year
+    unit = {1: "month", 3: "quarter", 12: "year"}[repo_unit(repo, today)]
+    tail = ", ".join(x for x in (repo["language"], f"{fmt_n(repo['stars'])} star{'s' if repo['stars'] != 1 else ''}") if x)
+    meta_lines = [f"Branched {c.strftime('%B %Y')}", "1 ring so far" if n == 1 else f"{n} rings, one a {unit}"]
+    meta_lines += [tail] if tail else []
+    desc_lines = wrap(repo["description"] or "No description yet.", "body", 18, 284, 3)
     y = 142
-    for line in wrap(repo["description"] or "No description yet.", "body", 18, 284, 3):
+    for line in desc_lines:
         p.append(doc.text(line, tx, y, 18, "body", fill=theme["text"]))
         y += 25
-    y0 = seasons[0]["label"]
-    rings_word = "ring" if n == 1 else "rings"
-    c = dt.date.fromisoformat(repo["created"])
-    meta = f"Branched {c.strftime('%B %Y')}, {n} {rings_word}"
-    p.append(doc.text(meta, tx, y + 14, 16, "italic", fill=theme["muted"]))
-    tail = ", ".join(x for x in (repo["language"], f"{fmt_n(repo['stars'])} star{'s' if repo['stars'] != 1 else ''}") if x)
-    p.append(doc.text(tail, tx, y + 37, 16, "italic", fill=theme["muted"]))
+    y += 14
+    for line in meta_lines:
+        p.append(doc.text(line, tx, y, 16, "italic", fill=theme["muted"]))
+        y += 23
     title = f"{repo['name']}: {repo['description']} Grown since {y0}; {repo['stars']} stars. Opens the repository."
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" '
             f'role="img" aria-label="{escape(title)}"><title>{escape(title)}</title>{CSS}'
@@ -696,6 +758,7 @@ def main() -> None:
     ap.add_argument("--repo-root", default=".", help="the profile repository to write into")
     ap.add_argument("--config", help="defaults to <repo-root>/profile.config.json")
     ap.add_argument("--today", help="pretend today is YYYY-MM-DD (for previews)")
+    ap.add_argument("--data", help="draw from a saved history JSON instead of the API (for testing)")
     a = ap.parse_args()
     ROOT = Path(a.repo_root).resolve()
     OUT = ROOT / "generated"
@@ -707,7 +770,12 @@ def main() -> None:
     use_archive = cfg.get("archive", True)
     repo = os.environ.get("GITHUB_REPOSITORY") or f"{cfg.get('login', 'your-username')}/{cfg.get('login', 'your-username')}"
 
-    if a.demo:
+    if a.data:
+        data = json.loads(Path(a.data).read_text())
+        for r in data["repos"]:
+            r["monthly"] = {tuple(int(x) for x in k.split("-")): v for k, v in r["monthly"].items()}
+        book = F.load_guestbook(ROOT)
+    elif a.demo:
         data = demo(cfg, today)
         book = F.load_guestbook(ROOT) or [{"login": n, "date": "2026-12-01", "issue": 0} for n in DEMO_GUESTS]
     else:
@@ -728,7 +796,7 @@ def main() -> None:
     season = F.season_of(today, cfg.get("hemisphere", "north")) if use_seasons else ""
     sprout = use_seasons and F.is_anniversary(dt.date.fromisoformat(data["joined"]), today)
     names = [e["login"] for e in book] if use_guestbook else []
-    max_rings = max((len(repo_seasons(r, today)) for r in data["repos"]), default=1)
+    max_rings = max((repo_age_months(r, today) for r in data["repos"]), default=1)
     carved = []
     for tname, theme in THEMES.items():
         FACES.clear()

@@ -98,16 +98,16 @@ def knot_labels(doc: Doc, cx, cy, labels, bark, theme, avoid: list[tuple], W, H)
         if ly < cy - 120 and abs(lx - cx) < 160:
             ly -= 26
         t1, t2 = lb["name"], f"branched {lb['created'].strftime('%b %Y')}"
-        w = max(face("italic").width(t1, 16), face("body").width(t2, 13))
+        w = max(face("italic").width(t1, 19), face("body").width(t2, 15))
         x0 = lx + 4 if right else lx - 4 - w
-        box = (x0, ly - 14, x0 + w, ly + 28)
+        box = (x0, ly - 16, x0 + w, ly + 32)
         if box[0] < 8 or box[2] > W - 8 or box[1] < 8 or box[3] > H - 8 or any(overlaps(box, t) for t in taken):
             continue
         taken.append(box)
         anchor = "start" if right else "end"
         tx = lx + 4 if right else lx - 4
-        out.append(doc.text(t1, tx, ly + 5, 16, "italic", fill=theme["text"], anchor=anchor))
-        out.append(doc.text(t2, tx, ly + 24, 13, "body", fill=theme["muted"], anchor=anchor))
+        out.append(doc.text(t1, tx, ly + 5, 19, "italic", fill=theme["text"], anchor=anchor))
+        out.append(doc.text(t2, tx, ly + 27, 15, "body", fill=theme["muted"], anchor=anchor))
     return '<g class="late">' + "".join(out) + "</g>"
 
 
@@ -264,7 +264,7 @@ def mini(data: dict, today: dt.date, upto: int, size: float, W: int = 600) -> st
     G = _g()
     seasons = [s for s in G.user_seasons(data, today) if s["label"] <= upto]
     seasons[-1] = dict(seasons[-1], frac=1.0)
-    g = G.grow(seasons, size, G.seeded(data["login"]), sigma=7)
+    g = G.grow_user(seasons, size, data["login"])
     cx = cy = W / 2
     k = size / 280
     body = G.draw_section(cx, cy, g, G.seeded(data["login"] + "w"), BARK * k, "m", animate=False)
@@ -334,7 +334,7 @@ def write_archive(root: Path, data: dict, today: dt.date) -> list[int]:
     rdir, cdir = root / "rings", root / "cards"
     rdir.mkdir(exist_ok=True)
     cdir.mkdir(exist_ok=True)
-    full = G.grow(seasons, 280, G.seeded(data["login"]), sigma=7)
+    full = G.grow_user(seasons, 280, data["login"])
     labels = [s["label"] for s in seasons]
     for y in done:
         rad = sum(full["rings"][labels.index(y)]["outer"]) / G.M / 280 * 230
