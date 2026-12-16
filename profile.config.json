@@ -1,0 +1,9 @@
+{
+  "login": "your-username",
+  "name": "",
+  "tagline": "",
+  "location": "",
+  "status": "Open to new projects",
+  "featured": [],
+  "excludeLanguages": ["HTML", "CSS", "Jupyter Notebook"]
+}
