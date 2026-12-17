@@ -1,78 +1,101 @@
-# Growth rings: setup
+# Setting up the stump profile
 
-Your GitHub history drawn as a cross-section of a tree, redrawn every day by your own
-GitHub Action. No outside services.
+Your profile README draws itself once a day from your GitHub data:
 
-- **Rings.** One per year since you joined. Busier years grow wider rings, and each ring
-  bulges where that year was busiest. Old years darken into heartwood; this year is a pale
-  ring still growing toward today.
-- **The crack.** Your longest break runs in from the bark to the year it happened.
-- **Knots.** Each featured repo leaves a knot in the ring for the month you created it,
-  with its branch trace running out to the bark. Below the tree, each repo becomes a small
-  branch cross-section grown from its own commit history.
-- **Guestbook.** A "Carve your name in this tree" link opens a ready-made issue. On its next
-  run (within minutes) the Action carves the issue author's username into the bark, thanks
-  them and closes the issue. When the bark is full, the oldest names weather away from the
-  drawing but stay listed in `GUESTBOOK.md`.
-- **Seasons.** Blossom in spring, leaf shadows in summer, falling leaves in autumn, snow in
-  winter, and a green shoot in the week of your GitHub anniversary.
-- **Rings archive.** `rings/<year>.svg` shows the tree at the end of each finished year,
-  with a gallery in `rings/README.md`. On the first run after a year ends, a 1280×640
-  year-end card is saved to `cards/<year>.png`, ready to post.
+- **The stump.** Rings are your past years, the outer ring is this year with one tower per day, roots are your skills and flags mark where your projects began.
+- **Tech stack.** One stack of blocks per skill: the language at the base, your tools on top.
+- **Get in touch.** Your contact links.
+- **Your snake** stays exactly as you wrote it, below everything else.
 
-## Install
+## 1. Clear out the old tree
 
-1. Create a public repository named exactly like your GitHub username.
-2. Copy everything from this folder into it and push to `main`.
-3. **Settings → Actions → General → Workflow permissions:** choose
-   **Read and write permissions**.
-4. **Settings → General → Features:** make sure **Issues** is ticked (the guestbook needs it).
-5. **Actions** tab → **Grow rings** → **Run workflow**. After that it runs daily, and
-   whenever someone opens a "Carve…" issue.
+In your `NITHINKR06/NITHINKR06` repository, delete what the earlier wood version added:
 
-## Personalise
+- `.github/workflows/grow-rings.yml` and `.github/workflows/draw-profile.yml`, if they are there
+- `action.yml`, `ACTION.md`, `scripts/`, `fonts/`
+- the drawings it made: `rings/`, `cards/` and any `*.svg` files in the repository root
 
-Edit `profile.config.json`. Blank fields fall back to your GitHub profile.
+Keep `.github/workflows/snake.yml`. It makes your snake.
 
-| Field | What it does |
-|---|---|
-| `login` | Your username. Only used when you run the script on your own computer. |
-| `name` | Name on the drawing. Blank uses your GitHub name. |
-| `tagline` | Line under your name. Blank uses your GitHub bio. |
-| `location` | Blank uses your GitHub location. |
-| `status` | An extra line, such as "Open to new projects". Blank hides it. |
-| `featured` | Repo names to draw as knots and branch cards, in order (up to 6). Empty uses your pinned repos. |
-| `guestbook` | `false` turns off carving and hides the link. |
-| `guestbookBlock` | Usernames that won't be carved. |
-| `seasons` | `false` keeps the drawing the same all year. |
-| `hemisphere` | `"south"` flips the seasons. |
-| `archive` | `false` turns off `rings/` and the year-end card. |
+## 2. Copy in these files
 
-Edit the links below the `rings:end` marker in `README.md`; the generator only rewrites
-the part between the markers.
+Copy everything from this folder into the repository root:
 
-## Guestbook: what it does and doesn't do
-
-- Only the issue **author's own username** is carved. The issue's title and text are never
-  drawn, so nobody can write anything else into your tree.
-- Bots, repeat visitors and names in `guestbookBlock` aren't carved; each gets a short
-  reply and the issue is closed.
-- To remove a name, delete its entry from `guestbook.json` and push.
-
-## Private contributions
-
-The built-in token only sees public activity. To count private contributions, create a
-classic personal access token with the `read:user` scope, add it as a repository secret
-named `PROFILE_TOKEN`, and turn on "Include private contributions on my profile" in your
-GitHub profile settings. The guestbook always uses the repository's own token.
-
-## Preview on your computer
-
-```sh
-pip install -r requirements.txt
-python scripts/generate.py --demo --repo-root /tmp/preview       # made-up history
-GITHUB_TOKEN=ghp_... python scripts/generate.py --repo-root .     # your real history
-python scripts/generate.py --demo --repo-root /tmp/p --today 2026-07-01   # see summer
+```
+README.md                      replaces your README (your snake block is already at the bottom)
+profile.config.json            your details: edit this, see step 3
+requirements.txt
+scripts/                       the drawing code
+fonts/                         Newsreader, under the SIL Open Font License (fonts/OFL.txt)
+.github/workflows/profile.yml  redraws the profile every day
 ```
 
-Typeface: Newsreader by Production Type, SIL Open Font License (`fonts/OFL.txt`).
+## 3. Check `profile.config.json`
+
+These parts came from your public profile, so they should already be right: your login, your six pinned repositories and your LinkedIn and portfolio links.
+
+**Check these before you push. They are my guesses:**
+
+- **`skills`.** The tools in each stack (Burp Suite, PyTorch, MongoDB, …) are examples. Replace them with what you really use. `base` is the language each skill is built on, and its block is thicker when more of your code is in that language.
+- **`projects`.** Change the `skills` on each project if needed. They decide which roots each project's flag belongs to. `tagline` is the short line on the flag; leave it empty to use the repository's description.
+- **`contact`.** Email and Résumé are empty, so they are hidden. Fill in `value` (what is shown) and `url` (where it links). An email address on its own becomes a `mailto:` link.
+- **`status`.** "Open to internships" is a guess. Change it or set it to `""` to hide the line.
+- **`theme`.** Use `"blueprint"` or `"timber"`.
+
+## 4. Let the workflow write to your repository
+
+Go to **Settings → Actions → General → Workflow permissions**, choose **Read and write permissions**, then save.
+
+## 5. Push
+
+Commit and push. Because `profile.config.json` changed, the **Draw profile** workflow starts by itself. You can also go to **Actions → Draw profile → Run workflow**.
+
+After about a minute it commits the drawings into `dist/` and fills in the top of `README.md`. From then on it redraws every day at 02:17 UTC.
+
+### Optional: count private contributions
+
+By default only public contributions are counted. To count private ones too, follow these steps:
+
+1. Create a classic token at <https://github.com/settings/tokens> with only the `read:user` scope.
+2. Add it as a repository secret named `PROFILE_TOKEN`.
+
+Never put the token in a file.
+
+## Your snake
+
+Your snake block sits below the generated part of the README, and the generator never touches it.
+
+As written, its three links point to `platane/snk`, which is the snake tool's own demo, so it shows that author's contributions. Your `snake.yml` already saves your own snake to the `output` branch of your repository. To show yours, change `platane/snk` to `NITHINKR06/NITHINKR06` in those three links.
+
+## Hover
+
+The stump and tech stack react to the mouse:
+
+- A tower rises and shows its date while the others sink.
+- A skill lights up its projects.
+- A tech block lifts.
+
+GitHub's profile page shows README images without hover. Clicking the stump opens it on its own, where hover works.
+
+## Trying it on your computer (optional)
+
+You don't need to do this, because the workflow does everything.
+
+```bash
+pip install -r requirements.txt
+python scripts/profile.py --demo                               # sample data, no token
+GITHUB_TOKEN=$(gh auth token) python scripts/profile.py        # your real data
+```
+
+Then open `dist/stump-blueprint.svg` in a browser.
+
+The workflow uses Python 3.12. On a very new Python, such as Fedora's 3.15, `uharfbuzz` may have no ready-made build yet. If `pip install` fails, use a Python 3.12 virtual environment.
+
+## What each file does
+
+| File | Job |
+|---|---|
+| `scripts/profile.py` | Reads your GitHub data, draws everything into `dist/` and updates the README between the `profile:start` and `profile:end` markers |
+| `scripts/stump.py` | The stump |
+| `scripts/sections.py` | Tech stack and contact links, in dark and light versions |
+| `scripts/typeset.py` | Turns text into shapes so the drawings look the same everywhere (GitHub blocks web fonts inside images) |

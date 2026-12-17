@@ -1,13 +1,32 @@
 {
-  "login": "your-username",
-  "name": "",
-  "tagline": "",
-  "location": "",
-  "status": "",
-  "featured": [],
-  "guestbook": true,
-  "guestbookBlock": [],
-  "seasons": true,
-  "hemisphere": "north",
-  "archive": true
+  "login": "NITHINKR06",
+  "theme": "blueprint",
+  "status": "Open to internships",
+
+  "skills": {
+    "Security": { "base": "Python", "tools": ["cryptography", "Burp Suite", "Wireshark", "Nmap"] },
+    "AI":       { "base": "Python", "tools": ["PyTorch", "OpenCV", "LLM APIs"] },
+    "Web":      { "base": "JavaScript", "tools": ["React", "Node.js", "Express", "MongoDB", "Tailwind CSS"] },
+    "Tools":    { "base": "Linux", "tools": ["Git", "Docker", "VS Code"] }
+  },
+
+  "projects": [
+    { "repo": "codesentinel",           "skills": ["Security", "AI"],        "tagline": "Finds vulnerability chains and patches them" },
+    { "repo": "cyberawareness",         "skills": ["Security", "AI", "Web"], "tagline": "Gamified cybersecurity learning" },
+    { "repo": "chc-secure-file-system", "skills": ["Security"],              "tagline": "Blockchain-linked file encryption" },
+    { "repo": "TastyEffect",            "skills": ["Web"],                   "tagline": "Recipes by meal and season" },
+    { "repo": "Employment",             "skills": ["Web"],                   "tagline": "" },
+    { "repo": "TrafficSense",           "skills": ["Web"],                   "tagline": "" }
+  ],
+
+  "contactTitle": "Get in touch",
+  "contactCaption": "",
+  "contact": [
+    { "label": "Email",     "value": "",                    "url": "" },
+    { "label": "LinkedIn",  "value": "in/nithinkr06",       "url": "https://www.linkedin.com/in/nithinkr06/" },
+    { "label": "Portfolio", "value": "n1thinkr.vercel.app", "url": "https://n1thinkr.vercel.app" },
+    { "label": "Résumé",    "value": "",                    "url": "" }
+  ],
+
+  "excludeLanguages": []
 }
