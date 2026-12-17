@@ -22,10 +22,10 @@
   "contactTitle": "Get in touch",
   "contactCaption": "",
   "contact": [
-    { "label": "Email",     "value": "",                    "url": "" },
+    { "label": "Email",     "value": "nithinpoojari717@gmail.com",                    "url": "mailto:nithinpoojari717@gmail.com" },
     { "label": "LinkedIn",  "value": "in/nithinkr06",       "url": "https://www.linkedin.com/in/nithinkr06/" },
     { "label": "Portfolio", "value": "n1thinkr.vercel.app", "url": "https://n1thinkr.vercel.app" },
-    { "label": "Résumé",    "value": "",                    "url": "" }
+    { "label": "Résumé",    "value": "/resume",                    "url": "https://n1thinkr.vercel.app/resume" }
   ],
 
   "excludeLanguages": []
