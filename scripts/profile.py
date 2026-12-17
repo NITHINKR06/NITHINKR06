@@ -145,6 +145,11 @@ def languages(snap: dict, cfg: dict) -> list[list]:
     return [[k, v] for k, v in sorted(tot.items(), key=lambda kv: -kv[1])]
 
 
+def one_line(text: str) -> str:
+    """GitHub bios can hold line breaks; a break inside README HTML ends the HTML block and shows it as text."""
+    return " ".join(str(text or "").split())
+
+
 def prepare(snap: dict, cfg: dict, today: dt.date) -> tuple[dict, dict, dict]:
     by_name = {r["name"].lower(): r for r in snap["repos"]}
     skills: dict = cfg.get("skills", {})
@@ -157,8 +162,8 @@ def prepare(snap: dict, cfg: dict, today: dt.date) -> tuple[dict, dict, dict]:
         projects.append({"name": r["name"], "created": r["created"],
                          "lines": [s for s in p.get("skills", []) if s in skills],
                          "tagline": p.get("tagline") or short_desc(r["description"])})
-    data = {"login": snap["login"], "name": cfg.get("name") or snap["name"] or snap["login"],
-            "bio": cfg.get("bio") or snap["bio"], "location": cfg.get("location", snap["location"]),
+    data = {"login": snap["login"], "name": one_line(cfg.get("name") or snap["name"] or snap["login"]),
+            "bio": one_line(cfg.get("bio") or snap["bio"]), "location": one_line(cfg.get("location", snap["location"])),
             "joined": snap["joined"], "days": snap["days"], "repo_count": snap["repo_count"]}
     lately = ""
     if snap["repos"]:
@@ -191,12 +196,12 @@ def contact_url(c: dict) -> str:
 
 def readme_block(data: dict, cfg: dict, skills: dict, contacts: list[dict], repo: str, branch: str, theme: str) -> str:
     raw = f"https://raw.githubusercontent.com/{repo}/{branch}/dist"
-    alt = f"{data['name']}: {data['bio']}".strip(": ")
+    alt = one_line(f"{data['name']}: {data['bio']}".strip(": "))
     out = [START, "",
            f'<a href="{raw}/stump-{theme}.svg"><img src="dist/stump-{theme}.svg" width="100%" alt="{escape(alt, quote=True)}"/></a>',
            ""]
     if skills:
-        alt_s = "Tech stack. " + "; ".join(f"{s}: {', '.join([v['base']] + v.get('tools', []))}" for s, v in skills.items())
+        alt_s = one_line("Tech stack. " + "; ".join(f"{s}: {', '.join([v['base']] + v.get('tools', []))}" for s, v in skills.items()))
         out += ["<br/><br/>", "", picture("dist/stack-dark.svg", "dist/stack-light.svg", alt_s), ""]
     if contacts:
         out += ["<br/><br/>", "", picture("dist/contact-dark.svg", "dist/contact-light.svg",
@@ -204,7 +209,7 @@ def readme_block(data: dict, cfg: dict, skills: dict, contacts: list[dict], repo
         w = f"{min(24, 96 // max(len(contacts), 1))}%"
         for i, c in enumerate(contacts):
             out.append(f'<a href="{escape(contact_url(c), quote=True)}">'
-                       + picture(f"dist/link-{i}-dark.svg", f"dist/link-{i}-light.svg", f"{c['label']}: {c['value']}", w)
+                       + picture(f"dist/link-{i}-dark.svg", f"dist/link-{i}-light.svg", one_line(f"{c['label']}: {c['value']}"), w)
                        + "</a>")
         out += ["</p>", ""]
     out += [END]
