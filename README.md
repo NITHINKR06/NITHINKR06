@@ -1,8 +1,6 @@
 <!-- profile:start -->
 
-<a href="https://raw.githubusercontent.com/NITHINKR06/NITHINKR06/main/dist/stump-blueprint.svg"><img src="dist/stump-blueprint.svg" width="100%" alt="NITHINKR06: Student at NMAMIT&#x27;27  |  CyberSecurity  |  Full Stack developer  | 
-
-Ex-Intern at Melsta Studio"/></a>
+<a href="https://raw.githubusercontent.com/NITHINKR06/NITHINKR06/main/dist/stump-blueprint.svg"><img src="dist/stump-blueprint.svg" width="100%" alt="NITHINKR06: Student at NMAMIT&#x27;27 | CyberSecurity | Full Stack developer | Ex-Intern at Melsta Studio"/></a>
 
 <br/><br/>
 
