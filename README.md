@@ -11,8 +11,10 @@
 <picture><source media="(prefers-color-scheme: dark)" srcset="dist/contact-dark.svg"/><source media="(prefers-color-scheme: light)" srcset="dist/contact-light.svg"/><img src="dist/contact-dark.svg" alt="Get in touch" width="100%"/></picture>
 
 <p align="left">
-<a href="https://www.linkedin.com/in/nithinkr06/"><picture><source media="(prefers-color-scheme: dark)" srcset="dist/link-0-dark.svg"/><source media="(prefers-color-scheme: light)" srcset="dist/link-0-light.svg"/><img src="dist/link-0-dark.svg" alt="LinkedIn: in/nithinkr06" width="24%"/></picture></a>
-<a href="https://n1thinkr.vercel.app"><picture><source media="(prefers-color-scheme: dark)" srcset="dist/link-1-dark.svg"/><source media="(prefers-color-scheme: light)" srcset="dist/link-1-light.svg"/><img src="dist/link-1-dark.svg" alt="Portfolio: n1thinkr.vercel.app" width="24%"/></picture></a>
+<a href="mailto:nithinpoojari717@gmail.com"><picture><source media="(prefers-color-scheme: dark)" srcset="dist/link-0-dark.svg"/><source media="(prefers-color-scheme: light)" srcset="dist/link-0-light.svg"/><img src="dist/link-0-dark.svg" alt="Email: nithinpoojari717@gmail.com" width="24%"/></picture></a>
+<a href="https://www.linkedin.com/in/nithinkr06/"><picture><source media="(prefers-color-scheme: dark)" srcset="dist/link-1-dark.svg"/><source media="(prefers-color-scheme: light)" srcset="dist/link-1-light.svg"/><img src="dist/link-1-dark.svg" alt="LinkedIn: in/nithinkr06" width="24%"/></picture></a>
+<a href="https://n1thinkr.vercel.app"><picture><source media="(prefers-color-scheme: dark)" srcset="dist/link-2-dark.svg"/><source media="(prefers-color-scheme: light)" srcset="dist/link-2-light.svg"/><img src="dist/link-2-dark.svg" alt="Portfolio: n1thinkr.vercel.app" width="24%"/></picture></a>
+<a href="https://n1thinkr.vercel.app/resume"><picture><source media="(prefers-color-scheme: dark)" srcset="dist/link-3-dark.svg"/><source media="(prefers-color-scheme: light)" srcset="dist/link-3-light.svg"/><img src="dist/link-3-dark.svg" alt="Résumé: /resume" width="24%"/></picture></a>
 </p>
 
 <!-- profile:end -->
